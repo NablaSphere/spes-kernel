@@ -236,26 +236,38 @@ static ssize_t palm_sensor_show(struct device *dev,
 				char *buf)
 {
 	struct xiaomi_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val;
 
+	if (!pdata)
+		return -ENODEV;
+
+	mutex_lock(&pdata->touch_dev.palm_mutex);
+	val = pdata->palm_value;
 	pdata->palm_changed = false;
-	return snprintf(buf, PAGE_SIZE, "%d\n", pdata->palm_value);
+	mutex_unlock(&pdata->touch_dev.palm_mutex);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
 }
 
 static ssize_t palm_sensor_store(struct device *dev,
 				 struct device_attribute *attr,
 				 const char *buf, size_t count)
 {
-	unsigned int input;
+	int input;
 	struct xiaomi_touch_pdata *pdata = dev_get_drvdata(dev);
 
-	if (sscanf(buf, "%d", &input) < 0)
+	if (!pdata || !pdata->touch_data)
+		return -ENODEV;
+
+	if (sscanf(buf, "%d", &input) != 1)
 		return -EINVAL;
 
-	if (pdata->touch_data->palm_sensor_write) {
+	mutex_lock(&pdata->touch_dev.mutex);
+	if (pdata->touch_data->palm_sensor_write)
 		pdata->touch_data->palm_sensor_write(!!input);
-	} else {
+	else
 		pr_err("%s: has not implement\n", __func__);
-	}
+	mutex_unlock(&pdata->touch_dev.mutex);
 
 	pr_info("%s: value: %d\n", __func__, !!input);
 	return count;
@@ -301,8 +313,6 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	touch_dev = &pdata->touch_dev;
 	mutex_init(&touch_dev->mutex);
 	mutex_init(&touch_dev->palm_mutex);
-	mutex_init(&touch_dev->psensor_mutex);
-	init_waitqueue_head(&touch_dev->wait_queue);
 
 	ret = xiaomi_touch_parse_dt(dev, pdata);
 	if (ret < 0) {
@@ -322,15 +332,19 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	}
 
 	touch_dev->class = class_create(THIS_MODULE, "touch");
-	if (!touch_dev->class) {
-		pr_err("%s: create device class err\n", __func__);
+	if (IS_ERR(touch_dev->class)) {
+		ret = PTR_ERR(touch_dev->class);
+		touch_dev->class = NULL;
+		pr_err("%s: create device class err: %d\n", __func__, ret);
 		goto class_create_err;
 	}
 
 	touch_dev->dev = device_create(touch_dev->class, NULL, 'T',
 				       NULL, "touch_dev");
-	if (!touch_dev->dev) {
-		pr_err("%s: create device dev err\n", __func__);
+	if (IS_ERR(touch_dev->dev)) {
+		ret = PTR_ERR(touch_dev->dev);
+		touch_dev->dev = NULL;
+		pr_err("%s: create device dev err: %d\n", __func__, ret);
 		goto device_create_err;
 	}
 
@@ -345,8 +359,6 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 	dev_set_drvdata(touch_dev->dev, pdata);
 	platform_set_drvdata(pdev, pdata);
 
-	touch_pdata = pdata;
-
 	touch_dev->attrs.attrs = touch_attr_group;
 	ret = sysfs_create_group(&touch_dev->dev->kobj, &touch_dev->attrs);
 	if (ret) {
@@ -355,6 +367,8 @@ static int xiaomi_touch_probe(struct platform_device *pdev)
 		ret = -ENODEV;
 		goto sys_group_err;
 	}
+
+	touch_pdata = pdata;
 
 	pr_info("%s: over\n", __func__);
 	return 0;
@@ -371,7 +385,6 @@ class_create_err:
 parse_dt_err:
 	mutex_destroy(&touch_dev->mutex);
 	mutex_destroy(&touch_dev->palm_mutex);
-	mutex_destroy(&touch_dev->psensor_mutex);
 	touch_pdata = NULL;
 	pr_err("%s: fail!\n", __func__);
 	return ret;
@@ -387,10 +400,14 @@ static int xiaomi_touch_remove(struct platform_device *pdev)
 
 	touch_dev = &pdata->touch_dev;
 
+	touch_pdata = NULL;
+
 	if (touch_dev->dev && touch_dev->attrs.attrs)
 		sysfs_remove_group(&touch_dev->dev->kobj, &touch_dev->attrs);
 
-	if (touch_dev->dev) {
+	misc_deregister(&touch_dev->misc_dev);
+
+	if (touch_dev->class && touch_dev->dev) {
 		device_destroy(touch_dev->class, touch_dev->dev->devt);
 		touch_dev->dev = NULL;
 	}
@@ -400,17 +417,11 @@ static int xiaomi_touch_remove(struct platform_device *pdev)
 		touch_dev->class = NULL;
 	}
 
-	misc_deregister(&touch_dev->misc_dev);
-
-	if (pdata->touch_data) {
-		kfree(pdata->touch_data);
-		pdata->touch_data = NULL;
-	}
+	kfree(pdata->touch_data);
+	pdata->touch_data = NULL;
 
 	mutex_destroy(&touch_dev->mutex);
 	mutex_destroy(&touch_dev->palm_mutex);
-	mutex_destroy(&touch_dev->psensor_mutex);
-	touch_pdata = NULL;
 	platform_set_drvdata(pdev, NULL);
 
 	return 0;
