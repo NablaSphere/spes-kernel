@@ -552,6 +552,7 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 	u8 chgin_dtls = 0;
 	u8 wcin_dtls = 0;
 	int error = 0;
+	bool irq_disabled = false;
 
 	max77729->fw_size = fw_bin_len;
 	fw_header = (max77729_fw_header *)fw_bin;
@@ -564,11 +565,14 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 
 	max77729_read_reg(max77729->charger,
 			MAX77729_CHG_REG_CNFG_00, &chg_cnfg_00);
-	/* Disable IRQ once before the update sequence.  The label is
-	 * used for internal state resets (offset/size/ret); IRQ must
-	 * NOT be disabled again on each pass through the label.
+	/* Disable IRQ once before the update sequence if already requested.
+	 * The label is used for internal state resets (offset/size/ret); IRQ
+	 * must NOT be disabled again on each pass through the label.
 	 */
-	disable_irq(max77729->irq);
+	if (max77729->irq_requested) {
+		disable_irq(max77729->irq);
+		irq_disabled = true;
+	}
 
 retry:
 	max77729_write_reg(max77729->muic, REG_PD_INT_M, 0xFF);
@@ -799,7 +803,8 @@ out:
 				MFD_DEV_NAME, __func__);
 	}
 
-	enable_irq(max77729->irq);
+	if (irq_disabled)
+		enable_irq(max77729->irq);
 	return error;
 }
 EXPORT_SYMBOL_GPL(max77729_usbc_fw_update);
@@ -960,13 +965,9 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 		goto err_unregister_debug;
 	}
 
-	/* disable irq only if valid */
-	if (max77729->irq > 0)
-		disable_irq(max77729->irq);
-
 	ret = max77729_irq_init(max77729);
 	if (ret < 0)
-		goto err_irq_init;
+		goto err_unregister_debug;
 
 	ret = mfd_add_devices(max77729->dev, -1, max77729_devs,
 				ARRAY_SIZE(max77729_devs), NULL, 0, NULL);
@@ -981,11 +982,8 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 	return 0;
 
 err_mfd:
+	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
-err_irq_init:
-	/* if IRQ was disabled earlier, re-enable it when failing after init */
-	if (max77729->irq > 0)
-		enable_irq(max77729->irq);
 err_unregister_debug:
 	if (max77729->debug)
 		i2c_unregister_device(max77729->debug);
