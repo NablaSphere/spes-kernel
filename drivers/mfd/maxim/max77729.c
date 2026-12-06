@@ -573,8 +573,13 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 	if (fw_header->magic == MAX77729_SIGN)
 		pr_info("[%s]: %s: matched\n", MFD_DEV_NAME, __func__);
 
-	max77729_read_reg(max77729->charger,
+	ret = max77729_read_reg(max77729->charger,
 			MAX77729_CHG_REG_CNFG_00, &chg_cnfg_00);
+	if (ret < 0) {
+		pr_err("[%s]: %s: Failed to read CHG_CNFG_00 (%d)\n",
+		       MFD_DEV_NAME, __func__, ret);
+		return ret;
+	}
 	/* Disable IRQ once before the update sequence if already requested.
 	 * The label is used for internal state resets (offset/size/ret); IRQ
 	 * must NOT be disabled again on each pass through the label.
@@ -635,8 +640,14 @@ retry:
 		 * fields from the same snapshot to avoid a race where
 		 * the register changes between two separate reads.
 		 */
-		max77729_read_reg(max77729->charger,
+		ret = max77729_read_reg(max77729->charger,
 				MAX77729_CHG_REG_DETAILS_00, &details_00);
+		if (ret < 0) {
+			pr_err("[%s]: %s: Failed to read CHG_DETAILS_00 (%d)\n",
+			       MFD_DEV_NAME, __func__, ret);
+			error = ret;
+			goto out;
+		}
 		wcin_dtls = (details_00 & 0x18) >> 3;
 		chgin_dtls = (details_00 & 0x60) >> 5;
 
@@ -997,6 +1008,8 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 err_mfd:
 	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
+	if (max77729->irq_base)
+		mutex_destroy(&max77729->irqlock);
 err_unregister_debug:
 	if (max77729->debug)
 		i2c_unregister_device(max77729->debug);
