@@ -855,12 +855,12 @@ static int fts_irq_registration(struct fts_ts_data *ts_data)
 	pdata->irq_gpio_flags = IRQF_TRIGGER_FALLING | IRQF_ONESHOT;
 	FTS_INFO("irq:%d, flag:0x%x", ts_data->irq, pdata->irq_gpio_flags);
 
-	ret = devm_request_threaded_irq(ts_data->dev, ts_data->irq,
-					fts_irq_handler, fts_irq_thread_handler,
-					pdata->irq_gpio_flags,
-					FTS_IRQ_NAME, ts_data);
+	ret = request_threaded_irq(ts_data->irq,
+				   fts_irq_handler, fts_irq_thread_handler,
+				   pdata->irq_gpio_flags,
+				   FTS_IRQ_NAME, ts_data);
 	if (ret) {
-		FTS_ERROR("devm_request_threaded_irq failed: %d", ret);
+		FTS_ERROR("request_threaded_irq failed: %d", ret);
 		return ret;
 	}
 
@@ -1853,9 +1853,12 @@ err_device_create:
 	if (active_panel)
 		drm_panel_notifier_unregister(active_panel, &ts_data->drm_notif);
 	mutex_unlock(&fts_panel_lock);
+	cancel_work_sync(&ts_data->resume_work);
+	cancel_work_sync(&ts_data->suspend_work);
 err_fwupg_init:
 	fts_fwupg_exit(ts_data);
 err_irq_reg:
+	free_irq(ts_data->irq, ts_data);
 err_esdcheck_init:
 #if FTS_ESDCHECK_EN
 	fts_esdcheck_exit(ts_data);
@@ -1922,12 +1925,17 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 		drm_panel_notifier_unregister(active_panel, &ts_data->drm_notif);
 	mutex_unlock(&fts_panel_lock);
 
-	fts_fwupg_exit(ts_data);
-
 	if (ts_data->pm_workqueue) {
 		cancel_work_sync(&ts_data->resume_work);
 		cancel_work_sync(&ts_data->suspend_work);
 	}
+
+	fts_fwupg_exit(ts_data);
+	fts_remove_sysfs(ts_data);
+	fts_release_apk_debug_channel(ts_data);
+
+	if (ts_data->irq > 0)
+		free_irq(ts_data->irq, ts_data);
 
 #if FTS_ESDCHECK_EN
 	fts_esdcheck_exit(ts_data);
@@ -1937,8 +1945,6 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 #if FTS_POINT_REPORT_CHECK_EN
 	fts_point_report_check_exit(ts_data);
 #endif
-	fts_remove_sysfs(ts_data);
-	fts_release_apk_debug_channel(ts_data);
 
 	if (ts_data->pm_workqueue) {
 		flush_workqueue(ts_data->pm_workqueue);
