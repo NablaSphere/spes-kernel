@@ -7,6 +7,7 @@ Hardened Linux `4.19-cip` kernel for the Xiaomi Redmi Note 11 / NFC (`spes` / `s
 - **Devices:** Xiaomi Redmi Note 11 (`spes`, `spes-sm5602`) and Redmi Note 11 NFC (`spesn`)
 - **Platform:** Qualcomm `khaje` (SM6225 / Bengal)
 - **Device Tree:** `Angxddeep` (`LineageOS sm8250`) kernel/DTBO layout
+- **Target ROMs:** AOSP-based custom ROMs (LineageOS, PixelOS, crDroid), preserving standard `/sys/class/power_supply/*` and `Charging_Adapter/pd_adapter` HAL ABIs
 - **Unsupported:** Murali device-tree ROMs
 
 ## Branches & Variants
@@ -21,7 +22,7 @@ Hardened Linux `4.19-cip` kernel for the Xiaomi Redmi Note 11 / NFC (`spes` / `s
 
 - **Defconfig:** `vendor/bengal-perf_defconfig` + `vendor/xiaomi/spes.config`
 - **Toolchain:** Clang 18 / LLD 18 (`ARCH=arm64 LLVM=1`, Ubuntu 24.04)
-- **Hardening:** ThinLTO, Clang CFI (`CONFIG_CFI_CLANG` + shadow), Shadow Call Stack, KFENCE, zero-initialized stack variables, hardened usercopy, unprivileged eBPF disabled by default (`CONFIG_BPF_UNPRIV_DEFAULT_OFF=y`), KASLR, PAN / SW-PAN
+- **Hardening:** ThinLTO, Clang CFI (`CONFIG_CFI_CLANG` + shadow), Shadow Call Stack, KFENCE, zero-initialized stack variables, hardened usercopy, unprivileged eBPF disabled by default (`CONFIG_BPF_UNPRIV_DEFAULT_OFF=y`), KASLR, PAN / SW-PAN, root-only (`0200`/`0600`) raw vendor debug/register/GPIO/firmware sysfs nodes (`fw_update`, `chip_id`/`data`, `fg_data`, `ow_gpio`, `ds_*`)
 - **Core Features:** PELT EAS with `UCLAMP` (`schedutil` default), `ZRAM` (`lzo-rle` default, `LZ4` / `ZSTD` available, `ZRAM_DEDUP`), `FQ_CODEL` default qdisc (`FQ` available), `CUBIC` default TCP congestion control (`BBR` available), `WireGuard`, built-in `exFAT`, `EROFS`, `F2FS`, `EXT4`, `FUSE_BPF`, `pstore` (`/proc/last_kmsg`), `st21nfc` (`CONFIG_NFC_ST21NFC=y`), and `uname` release reporting (`5.10.241`) for UID 0 (`root`-owned) Android BPF loaders (`netbpfload`, `netd`, `bpfloader`)
 
 ## Installation
