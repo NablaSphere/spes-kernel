@@ -928,25 +928,22 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 
 	/* create i2c dummy clients and validate each */
 	max77729->muic = i2c_new_dummy(i2c->adapter, I2C_ADDR_MUIC);
-	if (IS_ERR(max77729->muic)) {
-		ret = PTR_ERR(max77729->muic);
-		max77729->muic = NULL;
+	if (!max77729->muic) {
+		ret = -ENODEV;
 		goto err_destroy_wq;
 	}
 	i2c_set_clientdata(max77729->muic, max77729);
 
 	max77729->charger = i2c_new_dummy(i2c->adapter, I2C_ADDR_CHG);
-	if (IS_ERR(max77729->charger)) {
-		ret = PTR_ERR(max77729->charger);
-		max77729->charger = NULL;
+	if (!max77729->charger) {
+		ret = -ENODEV;
 		goto err_unregister_muic;
 	}
 	i2c_set_clientdata(max77729->charger, max77729);
 
 	max77729->fuelgauge = i2c_new_dummy(i2c->adapter, I2C_ADDR_FG);
-	if (IS_ERR(max77729->fuelgauge)) {
-		ret = PTR_ERR(max77729->fuelgauge);
-		max77729->fuelgauge = NULL;
+	if (!max77729->fuelgauge) {
+		ret = -ENODEV;
 		goto err_unregister_charger;
 	}
 	i2c_set_clientdata(max77729->fuelgauge, max77729);
@@ -954,9 +951,8 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 	max77729_usbc_fw_setting(max77729, 0);
 
 	max77729->debug = i2c_new_dummy(i2c->adapter, I2C_ADDR_DEBUG);
-	if (IS_ERR(max77729->debug)) {
-		ret = PTR_ERR(max77729->debug);
-		max77729->debug = NULL;
+	if (!max77729->debug) {
+		ret = -ENODEV;
 		goto err_unregister_fuelgauge;
 	}
 	i2c_set_clientdata(max77729->debug, max77729);
@@ -1041,19 +1037,10 @@ static int max77729_i2c_remove(struct i2c_client *i2c)
 
 	pdata = max77729->pdata;
 	/* only disable wake when enabled before */
-	if (pdata->wakeup)
+	if (pdata && pdata->wakeup)
 		device_init_wakeup(max77729->dev, 0);
 	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
-
-	if (max77729->muic)
-		i2c_unregister_device(max77729->muic);
-	if (max77729->charger)
-		i2c_unregister_device(max77729->charger);
-	if (max77729->fuelgauge)
-		i2c_unregister_device(max77729->fuelgauge);
-	if (max77729->debug)
-		i2c_unregister_device(max77729->debug);
 
 	if (max77729->fw_workqueue) {
 		cancel_work_sync(&max77729->fw_work);
@@ -1064,8 +1051,20 @@ static int max77729_i2c_remove(struct i2c_client *i2c)
 	if (pdata && pdata->irq_base >= 0)
 		irq_free_descs(pdata->irq_base, MAX77729_IRQ_NR);
 
+	if (max77729->irq_base)
+		mutex_destroy(&max77729->irqlock);
 	mutex_destroy(&max77729->irq_complete);
 	mutex_destroy(&max77729->i2c_lock);
+
+	if (max77729->muic)
+		i2c_unregister_device(max77729->muic);
+	if (max77729->charger)
+		i2c_unregister_device(max77729->charger);
+	if (max77729->fuelgauge)
+		i2c_unregister_device(max77729->fuelgauge);
+	if (max77729->debug)
+		i2c_unregister_device(max77729->debug);
+
 	i2c_set_clientdata(i2c, NULL);
 	kfree(max77729);
 
