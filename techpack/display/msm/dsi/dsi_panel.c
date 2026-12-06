@@ -4560,11 +4560,10 @@ int dsi_panel_enable(struct dsi_panel *panel)
 		       panel->name, rc);
 	} else {
 		panel->panel_initialized = true;
+		if (panel->hbm_mode)
+			dsi_panel_apply_hbm_mode_locked(panel, panel->hbm_mode);
 	}
 	mutex_unlock(&panel->panel_lock);
-
-	if (panel->hbm_mode)
-		dsi_panel_apply_hbm_mode(panel);
 
 	return rc;
 }
@@ -4591,7 +4590,7 @@ error:
 	return rc;
 }
 
-int dsi_panel_apply_hbm_mode(struct dsi_panel *panel)
+int dsi_panel_apply_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode)
 {
 	static const enum dsi_cmd_set_type type_map[] = {
 		DSI_CMD_SET_DISP_HBM_OFF,
@@ -4599,28 +4598,31 @@ int dsi_panel_apply_hbm_mode(struct dsi_panel *panel)
 		DSI_CMD_SET_HBM1_ON,
 		DSI_CMD_SET_HBM2_ON
 	};
-	enum dsi_cmd_set_type type;
-	int rc = 0;
-	int idx;
+	int rc;
 
-	if (!panel || !panel->panel_initialized) {
+	if (!panel) {
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
 	}
 
-	mutex_lock(&panel->panel_lock);
-
-	idx = panel->hbm_mode;
-	if (idx < 0 || idx >= (int)ARRAY_SIZE(type_map)) {
-		DSI_ERR("hbm_mode %d out of range\n", idx);
-		mutex_unlock(&panel->panel_lock);
+	if (!panel->panel_initialized) {
+		DSI_ERR("[%s] panel not initialized\n", panel->name);
 		return -EINVAL;
 	}
-	type = type_map[idx];
-	rc = dsi_panel_tx_cmd_set(panel, type);
 
-	mutex_unlock(&panel->panel_lock);
+	if (hbm_mode < 0 || hbm_mode >= (int)ARRAY_SIZE(type_map)) {
+		DSI_ERR("hbm_mode %d out of range\n", hbm_mode);
+		return -EINVAL;
+	}
 
+	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
+	    !panel->cur_mode->priv_info->cmd_sets[type_map[hbm_mode]].count) {
+		DSI_ERR("[%s] hbm_mode %d not supported\n",
+			panel->name, hbm_mode);
+		return -EOPNOTSUPP;
+	}
+
+	rc = dsi_panel_tx_cmd_set(panel, type_map[hbm_mode]);
 	return rc;
 }
 
