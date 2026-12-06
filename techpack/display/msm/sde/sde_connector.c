@@ -12,6 +12,7 @@
 #include "sde_connector.h"
 #include "sde_encoder.h"
 #include <linux/backlight.h>
+#include <linux/irq.h>
 #include <linux/string.h>
 #include "dsi_drm.h"
 #include "dsi_display.h"
@@ -477,6 +478,19 @@ int sde_connector_get_info(struct drm_connector *connector,
 	return c_conn->ops.get_info(&c_conn->base, info, c_conn->display);
 }
 
+static void _sde_connector_set_esd_irq(struct sde_connector *c_conn, bool en)
+{
+	if (!c_conn || !c_conn->esd_irq_registered || c_conn->esd_irq <= 0)
+		return;
+	if (en) {
+		if (atomic_cmpxchg(&c_conn->esd_irq_enabled, 0, 1) == 0)
+			enable_irq(c_conn->esd_irq);
+	} else {
+		if (atomic_cmpxchg(&c_conn->esd_irq_enabled, 1, 0) == 1)
+			disable_irq(c_conn->esd_irq);
+	}
+}
+
 void sde_connector_schedule_status_work(struct drm_connector *connector,
 		bool en)
 {
@@ -507,10 +521,12 @@ void sde_connector_schedule_status_work(struct drm_connector *connector,
 			/* Schedule ESD status check */
 			schedule_delayed_work(&c_conn->status_work,
 				msecs_to_jiffies(interval));
+			_sde_connector_set_esd_irq(c_conn, true);
 			c_conn->esd_status_check = true;
 		} else {
 			/* Cancel any pending ESD status check */
 			cancel_delayed_work_sync(&c_conn->status_work);
+			_sde_connector_set_esd_irq(c_conn, false);
 			c_conn->esd_status_check = false;
 		}
 	}
@@ -955,9 +971,10 @@ void sde_connector_esd_irq_cleanup(struct sde_connector *c_conn)
 
 	irq = c_conn->esd_irq;
 	if (irq > 0) {
-		disable_irq(irq);
+		_sde_connector_set_esd_irq(c_conn, false);
 		synchronize_irq(irq);
 		free_irq(irq, c_conn);
+		irq_clear_status_flags(irq, IRQ_NOAUTOEN);
 	}
 
 	c_conn->esd_irq_registered = false;
@@ -2207,6 +2224,7 @@ static irqreturn_t esd_err_irq_handle(int irq, void *data)
 	struct dsi_panel *panel;
 	struct gpio_desc *desc;
 	bool panel_on = false;
+	int recovery = 0;
 	int gpio_val = -1;
 	int ret = 0;
 
@@ -2224,23 +2242,36 @@ static irqreturn_t esd_err_irq_handle(int irq, void *data)
 
 	panel = dsi_display->panel;
 
-	desc = gpio_to_desc(panel->esd_config.esd_err_irq_gpio);
-	if (desc)
-		gpio_val = gpiod_get_value(desc);
-	else
-		gpio_val = gpio_get_value(panel->esd_config.esd_err_irq_gpio);
+	if (gpio_is_valid(panel->esd_config.esd_err_irq_gpio)) {
+		desc = gpio_to_desc(panel->esd_config.esd_err_irq_gpio);
+		if (desc)
+			gpio_val = gpiod_get_value(desc);
+		else
+			gpio_val = gpio_get_value(panel->esd_config.esd_err_irq_gpio);
+	}
 
+	dsi_panel_acquire_panel_lock(panel);
 	panel_on = dsi_panel_initialized(panel);
-	SDE_INFO("esd irq fired: gpio=%d val=%d panel_on=%d\n",
-		panel->esd_config.esd_err_irq_gpio, gpio_val, panel_on);
+	recovery = atomic_read(&panel->esd_recovery_pending);
+	SDE_INFO("esd irq fired: gpio=%d val=%d panel_on=%d recovery=%d\n",
+		panel->esd_config.esd_err_irq_gpio, gpio_val, panel_on,
+		recovery);
 
-	if (!panel_on)
+	if (!panel_on || recovery || !c_conn->encoder) {
+		dsi_panel_release_panel_lock(panel);
 		return IRQ_HANDLED;
+	}
 
 	ret = atomic_cmpxchg(&c_conn->esd_pending, 0, 1);
-	if (ret != 0)
+	if (ret != 0) {
+		dsi_panel_release_panel_lock(panel);
 		return IRQ_HANDLED;
+	}
 
+	atomic_set(&panel->esd_recovery_pending, 1);
+	dsi_panel_release_panel_lock(panel);
+
+	cancel_delayed_work(&c_conn->status_work);
 	_sde_connector_report_panel_dead(c_conn, false);
 
 	atomic_set(&c_conn->esd_pending, 0);
@@ -2549,13 +2580,16 @@ static int _sde_connector_install_properties(struct drm_device *dev,
 
 		/* register esd irq and enable it after panel enabled */
 		if (dsi_display && dsi_display->panel &&
+			dsi_display->panel->esd_config.esd_enabled &&
 			dsi_display->panel->esd_config.esd_err_irq > 0) {
 			int irq = dsi_display->panel->esd_config.esd_err_irq;
 			unsigned long irqflags = dsi_display->panel->esd_config.esd_err_irq_flags;
 
+			irq_set_status_flags(irq, IRQ_NOAUTOEN);
 			rc = request_threaded_irq(irq, NULL, esd_err_irq_handle,
 					irqflags, "esd_err_irq", c_conn);
 			if (rc < 0) {
+				irq_clear_status_flags(irq, IRQ_NOAUTOEN);
 				SDE_ERROR("request irq(%d) failed, rc=%d\n", irq, rc);
 			} else {
 				SDE_INFO("requested esd irq %d (irqflags=0x%lx)\n", irq, irqflags);
@@ -2782,6 +2816,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 			c_conn);
 
 	atomic_set(&c_conn->esd_pending, 0);
+	atomic_set(&c_conn->esd_irq_enabled, 0);
 	c_conn->esd_irq = 0;
 	c_conn->esd_irq_registered = false;
 
@@ -2821,6 +2856,7 @@ error_destroy_property:
 
 	msm_property_destroy(&c_conn->property_info);
 error_cleanup_fence:
+	sde_connector_esd_irq_cleanup(c_conn);
 	mutex_destroy(&c_conn->lock);
 	sde_fence_deinit(c_conn->retire_fence);
 error_cleanup_conn:
