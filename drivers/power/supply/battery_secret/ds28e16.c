@@ -1111,6 +1111,18 @@ static int verify_get_property(struct power_supply *psy,
 		mutex_unlock(&ds->cfg_lock);
 		break;
 
+	case POWER_SUPPLY_PROP_AUTH_ANON:
+		mutex_lock(&ds->cfg_lock);
+		val->intval = ds->auth_anon ? 1 : 0;
+		mutex_unlock(&ds->cfg_lock);
+		break;
+
+	case POWER_SUPPLY_PROP_AUTH_BDCONST:
+		mutex_lock(&ds->cfg_lock);
+		val->intval = ds->auth_bdconst ? 1 : 0;
+		mutex_unlock(&ds->cfg_lock);
+		break;
+
 	case POWER_SUPPLY_PROP_ROMID:
 		ret = ds28e16_read_romid_retry(ds, romid);
 		if (ret != DS_TRUE)
