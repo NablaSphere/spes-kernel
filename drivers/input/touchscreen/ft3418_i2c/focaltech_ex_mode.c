@@ -160,11 +160,10 @@ static void fts_charger_work_func(struct work_struct *work)
 	int ret;
 
 	ret = fts_charger_read_usb_online(&online);
-	if (ret < 0)
-		return;
 
 	mutex_lock(&ts_data->charger_lock);
-	ts_data->charger_mode = online ? ENABLE : DISABLE;
+	if (ret == 0)
+		ts_data->charger_mode = online ? ENABLE : DISABLE;
 	fts_charger_apply_locked(ts_data);
 	mutex_unlock(&ts_data->charger_lock);
 }
@@ -451,6 +450,10 @@ int fts_ex_mode_init(struct fts_ts_data *ts_data)
 
 	if (ts_data->ts_workqueue)
 		queue_work(ts_data->ts_workqueue, &ts_data->charger_work);
+#else
+	mutex_lock(&ts_data->charger_lock);
+	fts_charger_apply_locked(ts_data);
+	mutex_unlock(&ts_data->charger_lock);
 #endif
 
 	return 0;
