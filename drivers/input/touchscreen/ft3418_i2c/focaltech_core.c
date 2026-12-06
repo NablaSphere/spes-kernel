@@ -2049,6 +2049,7 @@ static int fts_ts_suspend(struct device *dev)
 	FTS_DEBUG("Enter tp suspend");
 
 	fts_irq_disable();
+	synchronize_irq(ts_data->irq);
 	fts_release_all_finger();
 
 #if FTS_ESDCHECK_EN
@@ -2061,7 +2062,6 @@ static int fts_ts_suspend(struct device *dev)
 			FTS_ERROR("gesture suspend failed: %d; falling back to power suspend",
 				  ret);
 		} else {
-			fts_irq_enable();
 			power_suspend = false;
 		}
 	} else {
@@ -2082,6 +2082,9 @@ static int fts_ts_suspend(struct device *dev)
 	mutex_lock(&ts_data->bus_lock);
 	WRITE_ONCE(ts_data->suspended, true);
 	mutex_unlock(&ts_data->bus_lock);
+
+	if (!power_suspend)
+		fts_irq_enable();
 
 	return 0;
 }
@@ -2105,6 +2108,8 @@ static int fts_ts_resume(struct device *dev)
 	mutex_unlock(&ts_data->bus_lock);
 
 	FTS_DEBUG("Enter tp resume");
+	fts_irq_disable();
+	synchronize_irq(ts_data->irq);
 	fts_release_all_finger();
 
 	if (!ts_data->ic_info.is_incell) {
