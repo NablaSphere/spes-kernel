@@ -10,6 +10,7 @@
 
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/types.h>
 
 struct onewire_bus;
@@ -30,6 +31,7 @@ struct onewire_bus_ops {
 struct onewire_bus {
 	const struct onewire_bus_ops *ops;
 	void *priv;
+	struct mutex lock;
 	struct kref ref;
 	struct list_head node;
 	char name[32];

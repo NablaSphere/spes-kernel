@@ -6,6 +6,7 @@
  *
  */
 #include "ucl_sha3.h"
+#include "ucl_retdefs.h"
 #include <linux/string.h>
 #include "sha384_software.h"
 
@@ -22,11 +23,23 @@
 static int sha3_256_hmac_phase(const u8 *pad, const u8 *data,
 			       u32 data_len, u8 *out)
 {
-	u8 cat_input[1024];
+	struct ucl_sha3_ctx ctx;
+	int ret;
 
-	memcpy(cat_input, pad, 136);
-	memcpy(&cat_input[136], data, data_len);
-	return ucl_sha3_256(out, cat_input, 136 + data_len);
+	ret = ucl_sha3_256_init(&ctx);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_core(&ctx, pad, 136);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_core(&ctx, data, data_len);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_finish(out, &ctx);
+
+out:
+	memzero_explicit(&ctx, sizeof(ctx));
+	return ret;
 }
 
 int sha3_256_hmac(const u8 *key, u32 key_len,
@@ -60,6 +73,11 @@ int sha3_256_hmac(const u8 *key, u32 key_len,
 
 	/* copy only the meaningful 32-byte digest to the caller's buffer */
 	memcpy(mac, tmac, UCL_SHA3_256_HASHSIZE);
+
+	memzero_explicit(ipad, sizeof(ipad));
+	memzero_explicit(opad, sizeof(opad));
+	memzero_explicit(thash, sizeof(thash));
+	memzero_explicit(tmac, sizeof(tmac));
 
 	return 1;
 }
