@@ -3319,40 +3319,16 @@ static int dsi_panel_parse_esd_config(struct dsi_panel *panel)
 	struct drm_panel_esd_config *esd_config;
 	struct dsi_parser_utils *utils = &panel->utils;
 	u8 *esd_mode = NULL;
-	unsigned long irqflags;
+	enum of_gpio_flags flags = 0;
 	int gpio;
 
 	esd_config = &panel->esd_config;
 	esd_config->status_mode = ESD_MODE_MAX;
+	esd_config->esd_err_irq_gpio = -EINVAL;
+	esd_config->esd_err_irq = 0;
+	esd_config->esd_err_irq_flags = 0;
 	esd_config->esd_enabled = utils->read_bool(utils->data,
 		"qcom,esd-check-enabled");
-
-	/* ESD err will be parsed and prioritized */
-	gpio = of_get_named_gpio_flags(panel->panel_of_node,
-			"qcom,esd-err-irq-gpio", 0,
-			(enum of_gpio_flags *)&irqflags);
-	if (!gpio_is_valid(gpio)) {
-		DSI_ERR("qcom,esd-err-irq-gpio missing/invalid (%d)\n", gpio);
-	} else {
-		esd_config->esd_err_irq_flags = irqflags;
-
-		rc = devm_gpio_request_one(panel->parent, gpio, GPIOF_IN, "esd_err_int_gpio");
-		if (rc) {
-			DSI_ERR("gpio_request(%d) failed, rc=%d\n", gpio, rc);
-		} else {
-			rc = gpio_to_irq(gpio);
-			if (rc < 0) {
-				DSI_ERR("gpio_to_irq(%d) failed, rc=%d\n", gpio, rc);
-			} else {
-				esd_config->esd_err_irq_gpio = gpio;
-				esd_config->esd_err_irq = rc;
-				DSI_INFO("parser saved esd gpio=%d irq=%d irqflags=0x%lx\n",
-						esd_config->esd_err_irq_gpio,
-						esd_config->esd_err_irq,
-						esd_config->esd_err_irq_flags);
-			}
-		}
-	}
 
 	if (!esd_config->esd_enabled)
 		return 0;
@@ -3398,6 +3374,39 @@ static int dsi_panel_parse_esd_config(struct dsi_panel *panel)
 	}
 
 	DSI_DEBUG("ESD enabled with mode: %s\n", esd_mode);
+
+	gpio = of_get_named_gpio_flags(panel->panel_of_node,
+			"qcom,esd-err-irq-gpio", 0, &flags);
+	if (!gpio_is_valid(gpio)) {
+		if (gpio == -ENOENT)
+			DSI_DEBUG("qcom,esd-err-irq-gpio not specified\n");
+		else
+			DSI_ERR("qcom,esd-err-irq-gpio invalid (%d)\n", gpio);
+	} else {
+		int irq_rc;
+
+		irq_rc = devm_gpio_request_one(panel->parent, gpio, GPIOF_IN,
+				"esd_err_int_gpio");
+		if (irq_rc) {
+			DSI_ERR("gpio_request(%d) failed, rc=%d\n",
+					gpio, irq_rc);
+		} else {
+			irq_rc = gpio_to_irq(gpio);
+			if (irq_rc < 0) {
+				DSI_ERR("gpio_to_irq(%d) failed, rc=%d\n",
+						gpio, irq_rc);
+			} else {
+				esd_config->esd_err_irq_gpio = gpio;
+				esd_config->esd_err_irq = irq_rc;
+				esd_config->esd_err_irq_flags =
+						(unsigned long)flags;
+				DSI_INFO("parser saved esd gpio=%d irq=%d irqflags=0x%lx\n",
+						esd_config->esd_err_irq_gpio,
+						esd_config->esd_err_irq,
+						esd_config->esd_err_irq_flags);
+			}
+		}
+	}
 
 	return 0;
 

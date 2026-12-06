@@ -489,6 +489,7 @@ struct sde_connector {
 
 	int esd_irq;
 	bool esd_irq_registered;
+	atomic_t esd_irq_enabled;
 	atomic_t esd_pending;
 };
 
