@@ -628,7 +628,8 @@ static int fts_read_touchdata(struct fts_ts_data *data)
 	if (data->log_level >= 3)
 		fts_show_touch_buffer(buf, FTS_TOUCH_DATA_LEN);
 
-	if (data->gesture_mode || data->aod_changed) {
+	if (READ_ONCE(data->suspended) &&
+	    (READ_ONCE(data->gesture_mode) || READ_ONCE(data->aod_changed))) {
 		gbuf = buf + FTS_TOUCH_DATA_LEN;
 		memset(gbuf, 0, FTS_GESTURE_DATA_LEN);
 
