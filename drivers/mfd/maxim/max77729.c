@@ -399,7 +399,8 @@ static int max77729_usbc_wait_response(struct max77729_dev *max77729)
 	return 0;
 }
 
-static int __max77729_usbc_fw_update(struct max77729_dev *max77729, const u8 *fw_bin)
+static int __max77729_usbc_fw_update(struct max77729_dev *max77729,
+		const u8 *fw_bin, size_t remaining)
 {
 	u8 fw_cmd = FW_CMD_END;
 	u8 fw_len = 0;
@@ -407,7 +408,10 @@ static int __max77729_usbc_fw_update(struct max77729_dev *max77729, const u8 *fw
 	u8 fw_data_len = 0;
 	u8 fw_data[FW_CMD_WRITE_SIZE] = { 0, };
 	u8 verify_data[FW_VERIFY_DATA_SIZE] = { 0, };
-	int ret = -FW_UPDATE_CMD_FAIL;
+	int ret = FW_UPDATE_CMD_FAIL;
+
+	if (remaining < 1)
+		return FW_UPDATE_MAX_LENGTH_FAIL;
 
 	/*
 	 * fw_bin[0] = Write Command (0x01)
@@ -427,35 +431,32 @@ static int __max77729_usbc_fw_update(struct max77729_dev *max77729, const u8 *fw
 		return FW_UPDATE_END;
 	}
 
+	if (remaining < 3)
+		return FW_UPDATE_MAX_LENGTH_FAIL;
+
 	/*
 	 * fw_bin[1] = Length ( OPCode + Data )
 	 */
 	fw_len = fw_bin[1];
 
 	/*
-	 * Check fw data length
-	 * We support 0x22 or 0x04 only
-	 */
-	if (fw_len != 0x22 && fw_len != 0x04)
-		return FW_UPDATE_MAX_LENGTH_FAIL;
-
-	/*
 	 * fw_bin[2] = OPCode
 	 */
 	fw_opcode = fw_bin[2];
 
-	/*
-	 * In case write command,
-	 * fw_bin[35:3] = Data
-	 *
-	 * In case read command,
-	 * fw_bin[5:3] = Data
-	 */
-	fw_data_len = fw_len - 1; /* exclude opcode */
-	memcpy(fw_data, &fw_bin[3], fw_data_len);
-
 	switch (fw_cmd) {
 	case FW_CMD_WRITE:
+		/*
+		 * In case write command,
+		 * fw_len must be 0x22 (opcode + 33 bytes data)
+		 * fw_bin[35:3] = Data
+		 */
+		if (fw_len != 0x22 || remaining < FW_CMD_WRITE_SIZE)
+			return FW_UPDATE_MAX_LENGTH_FAIL;
+
+		fw_data_len = fw_len - 1; /* exclude opcode */
+		memcpy(fw_data, &fw_bin[3], fw_data_len);
+
 		if (fw_data_len > I2C_SMBUS_BLOCK_MAX) {
 			/* write the half data */
 			max77729_bulk_write(max77729->muic,
@@ -477,14 +478,20 @@ static int __max77729_usbc_fw_update(struct max77729_dev *max77729, const u8 *fw
 		if (ret)
 			return ret;
 
-		/*
-		 * Why do we need 1ms sleep in case MQ81?
-		 */
-		/* msleep(1); */
-
 		return FW_CMD_WRITE_SIZE;
 
 	case FW_CMD_READ:
+		/*
+		 * In case read command,
+		 * fw_len must be 0x04 (opcode + 3 bytes verify data)
+		 * fw_bin[5:3] = Data
+		 */
+		if (fw_len != 0x04 || remaining < FW_CMD_READ_SIZE)
+			return FW_UPDATE_MAX_LENGTH_FAIL;
+
+		fw_data_len = fw_len - 1; /* exclude opcode, == FW_VERIFY_DATA_SIZE */
+		memcpy(fw_data, &fw_bin[3], fw_data_len);
+
 		max77729_bulk_read(max77729->muic,
 				fw_opcode,
 				fw_data_len,
@@ -553,6 +560,9 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 	u8 wcin_dtls = 0;
 	int error = 0;
 	bool irq_disabled = false;
+
+	if (!fw_bin || fw_bin_len < FW_HEADER_SIZE)
+		return -EINVAL;
 
 	max77729->fw_size = fw_bin_len;
 	fw_header = (max77729_fw_header *)fw_bin;
@@ -699,7 +709,8 @@ retry:
 		try_command = 0;
 
 		for (offset = FW_HEADER_SIZE; offset < fw_bin_len && size != FW_UPDATE_END;) {
-			size = __max77729_usbc_fw_update(max77729, &fw_bin[offset]);
+			size = __max77729_usbc_fw_update(max77729, &fw_bin[offset],
+					fw_bin_len - offset);
 			switch (size) {
 			case FW_UPDATE_VERIFY_FAIL:
 				/* offset adjustment here has no effect because
@@ -744,6 +755,12 @@ retry:
 				pr_info("[%s]: %s: Completed\n", MFD_DEV_NAME, __func__);
 				break;
 			default:
+				if (size <= 0) {
+					pr_info("[%s]: %s: Failed to update FW. ret %d, offset %d\n",
+							MFD_DEV_NAME, __func__, size, offset);
+					error = -EIO;
+					goto out;
+				}
 				offset += size;
 				break;
 			}

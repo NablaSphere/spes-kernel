@@ -109,10 +109,14 @@ static void max77729_process_pd(struct max77729_usbc_platform_data *usbc_data)
 
 void max77729_select_pdo(int num)
 {
-	struct max77729_pd_data *pd_data = g_usbc_data->pd_data;
+	struct max77729_pd_data *pd_data;
 	usbc_cmd_data value;
 	u8 temp;
 
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
+
+	pd_data = g_usbc_data->pd_data;
 	init_usbc_cmd_data(&value);
 	pr_info("NUM(%d)", num);
 
@@ -170,6 +174,9 @@ void max77729_set_enable_pps(bool enable, int ppsVol, int ppsCur)
 {
 	usbc_cmd_data value;
 
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
+
 	init_usbc_cmd_data(&value);
 	value.opcode = OPCODE_SET_PPS;
 	if (enable) {
@@ -179,13 +186,13 @@ void max77729_set_enable_pps(bool enable, int ppsVol, int ppsCur)
 		value.write_data[3] = (ppsCur / 50) & 0x7F; //Default Operating Current, 50mA
 		value.write_length = 4;
 		value.read_length = 1;
-		pr_info("PPS_On (Vol:%dmV, Cur:%dmA)", ppsVol, ppsCur);
+		pr_debug("PPS_On (Vol:%dmV, Cur:%dmA)", ppsVol, ppsCur);
 	} else {
 		g_usbc_data->pd_data->bPPS_on = false;
 		value.write_data[0] = 0x0; //PPS_ON Off
 		value.write_length = 1;
 		value.read_length = 1;
-		pr_info("PPS_Off");
+		pr_debug("PPS_Off");
 	}
 	max77729_usbc_opcode_write(g_usbc_data, &value);
 }
@@ -200,7 +207,7 @@ void max77729_response_set_pps(struct max77729_usbc_platform_data *usbc_data,
 	else
 		usbc_data->pd_data->bPPS_on = false;
 
-	pr_info("PPS_%s (0x%02X)", usbc_data->pd_data->bPPS_on ? "On" : "Off", result);
+	pr_debug("PPS_%s (0x%02X)", usbc_data->pd_data->bPPS_on ? "On" : "Off", result);
 }
 
 void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_data,
@@ -210,32 +217,32 @@ void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_dat
 	u8 status[5];
 	u8 vbvolt;
 
-	pr_info("%s (0x%02X)", result ? "Error," : "Sent,", result);
+	pr_debug("%s (0x%02X)", result ? "Error," : "Sent,", result);
 
 	switch (result) {
 	case 0x00:
-		pr_info("Sent APDO Request Message to Port Partner(0x%02X)", result);
+		pr_debug("Sent APDO Request Message to Port Partner(0x%02X)", result);
 		break;
 	case 0x01:
-		pr_info("Error, Invalid APDO position(0x%02X)", result);
+		pr_debug("Error, Invalid APDO position(0x%02X)", result);
 		break;
 	case 0x02:
-		pr_info("Error, Invalid Output Voltage(0x%02X)", result);
+		pr_debug("Error, Invalid Output Voltage(0x%02X)", result);
 		break;
 	case 0x03:
-		pr_info("Error, Invalid Operating Current(0x%02X)", result);
+		pr_debug("Error, Invalid Operating Current(0x%02X)", result);
 		break;
 	case 0x04:
-		pr_info("Error, PPS Function Off(0x%02X)", result);
+		pr_debug("Error, PPS Function Off(0x%02X)", result);
 		break;
 	case 0x05:
-		pr_info("Error, Not in SNK Ready State(0x%02X)", result);
+		pr_debug("Error, Not in SNK Ready State(0x%02X)", result);
 		break;
 	case 0x06:
-		pr_info("Error, PD2.0 Contract(0x%02X)", result);
+		pr_debug("Error, PD2.0 Contract(0x%02X)", result);
 		break;
 	case 0x07:
-		pr_info("Error, SinkTxNg(0x%02X)", result);
+		pr_debug("Error, SinkTxNg(0x%02X)", result);
 		break;
 	default:
 		break;
@@ -244,7 +251,7 @@ void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_dat
 	max77729_bulk_read(usbc_data->muic, MAX77729_USBC_REG_USBC_STATUS1, 5, status);
 	vbvolt = (status[2] & BIT_VBUSDet) >> BC_STATUS_VBUSDET_SHIFT;
 	if (vbvolt != 0x01)
-		pr_info("Error, VBUS isn't above 5V(0x%02X)", vbvolt);
+		pr_debug("Error, VBUS isn't above 5V(0x%02X)", vbvolt);
 
 	/* retry if the state of sink is not stable yet */
 	if ((result == 0x05 || result == 0x07) && vbvolt == 0x1) {
@@ -255,42 +262,47 @@ void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_dat
 
 int max77729_select_pps(int num, int ppsVol, int ppsCur)
 {
-	struct max77729_pd_data *pd_data = g_usbc_data->pd_data;
+	struct max77729_pd_data *pd_data;
 	usbc_cmd_data value;
 
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return -ENODEV;
+
+	pd_data = g_usbc_data->pd_data;
 	if (!g_usbc_data->pd_active) {
-		pr_info("pd charger remove.");
+		pr_debug("pd charger remove.");
 		return -EINVAL;
 	}
 
-	/* [dchg] TODO: check more below option */
-	if (num > pd_data->pd_noti.sink_status.available_pdo_num) {
-		pr_info("request pdo num(%d) is higher then available pdo.", num);
+	if (num < 1 || num > MAX_PDO_NUM ||
+	    num > pd_data->pd_noti.sink_status.available_pdo_num) {
+		pr_debug("request pdo num(%d) is out of range (available:%d).",
+			num, pd_data->pd_noti.sink_status.available_pdo_num);
 		return -EINVAL;
 	}
 
 	if (!pd_data->pd_noti.sink_status.power_list[num].apdo) {
-		pr_info("request pdo num(%d) is not apdo.", num);
+		pr_debug("request pdo num(%d) is not apdo.", num);
 		return -EINVAL;
 	} else
 		pd_data->pd_noti.sink_status.selected_pdo_num = num;
 
 	if (ppsVol > pd_data->pd_noti.sink_status.power_list[num].max_voltage) {
-		pr_info("ppsVol is over(%d, max:%d)",
+		pr_debug("ppsVol is over(%d, max:%d)",
 			ppsVol, pd_data->pd_noti.sink_status.power_list[num].max_voltage);
 		ppsVol = pd_data->pd_noti.sink_status.power_list[num].max_voltage;
 	} else if (ppsVol < pd_data->pd_noti.sink_status.power_list[num].min_voltage) {
-		pr_info("ppsVol is under(%d, min:%d)",
+		pr_debug("ppsVol is under(%d, min:%d)",
 			ppsVol, pd_data->pd_noti.sink_status.power_list[num].min_voltage);
 		ppsVol = pd_data->pd_noti.sink_status.power_list[num].min_voltage;
 	}
 
 	if (ppsCur > pd_data->pd_noti.sink_status.power_list[num].max_current) {
-		pr_info("ppsCur is over(%d, max:%d)",
+		pr_debug("ppsCur is over(%d, max:%d)",
 			ppsCur, pd_data->pd_noti.sink_status.power_list[num].max_current);
 		ppsCur = pd_data->pd_noti.sink_status.power_list[num].max_current;
 	} else if (ppsCur < 0) {
-		pr_info("ppsCur is under(%d, 0)",
+		pr_debug("ppsCur is under(%d, 0)",
 			ppsCur);
 		ppsCur = 0;
 	}
@@ -298,7 +310,7 @@ int max77729_select_pps(int num, int ppsVol, int ppsCur)
 	pd_data->pd_noti.sink_status.pps_voltage = ppsVol;
 	pd_data->pd_noti.sink_status.pps_current = ppsCur;
 
-	pr_info("PPS PDO(%d), voltage(%d), current(%d), is selected to change",
+	pr_debug("PPS PDO(%d), voltage(%d), current(%d), is selected to change",
 		pd_data->pd_noti.sink_status.selected_pdo_num, ppsVol, ppsCur);
 
 	if (!pd_data->bPPS_on)
@@ -316,22 +328,29 @@ int max77729_select_pps(int num, int ppsVol, int ppsCur)
 	value.read_length = 1; /* Result */
 	max77729_usbc_opcode_write(g_usbc_data, &value);
 
-/* [dchg] TODO: add return value */
 	return 0;
 }
 
 void max77729_pd_retry_work(struct work_struct *work)
 {
-	struct max77729_pd_data *pd_data = g_usbc_data->pd_data;
+	struct max77729_pd_data *pd_data;
 	usbc_cmd_data value;
-	u8 num;
+	int num;
 
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
+
+	pd_data = g_usbc_data->pd_data;
 	if (pd_data->pd_noti.event == PDIC_NOTIFY_EVENT_DETACH)
 		return;
 
-	init_usbc_cmd_data(&value);
 	num = pd_data->pd_noti.sink_status.selected_pdo_num;
-	pr_info("latest selected_pdo_num(%d)", num);
+	if (num < 1 || num > MAX_PDO_NUM ||
+	    num > pd_data->pd_noti.sink_status.available_pdo_num)
+		return;
+
+	init_usbc_cmd_data(&value);
+	pr_debug("latest selected_pdo_num(%d)", num);
 	g_usbc_data->pn_flag = false;
 
 	if (pd_data->pd_noti.sink_status.power_list[num].apdo) {
@@ -351,13 +370,16 @@ void max77729_pd_retry_work(struct work_struct *work)
 		max77729_usbc_opcode_write(g_usbc_data, &value);
 	}
 
-	pr_info("OPCODE(0x%02x) W_LENGTH(%d) R_LENGTH(%d) NUM(%d)",
+	pr_debug("OPCODE(0x%02x) W_LENGTH(%d) R_LENGTH(%d) NUM(%d)",
 		value.opcode, value.write_length, value.read_length, num);
 }
 
 void max77729_usbc_icurr(u8 curr)
 {
 	usbc_cmd_data value;
+
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
 
 	init_usbc_cmd_data(&value);
 	value.opcode = OPCODE_CHGIN_ILIM_W;
@@ -376,6 +398,9 @@ void max77729_set_fw_noautoibus(int enable)
 {
 	usbc_cmd_data value;
 	u8 op_data = 0x00;
+
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
 
 	switch (enable) {
 	case MAX77729_AUTOIBUS_FW_AT_OFF:
@@ -405,7 +430,7 @@ void max77729_set_fw_noautoibus(int enable)
 }
 EXPORT_SYMBOL(max77729_set_fw_noautoibus);
 
-#define MAX_SNKCAP_ELEMS 256
+#define MAX_SNKCAP_ELEMS OPCODE_DATA_LENGTH
 #define LOG_BUF_SIZE 1024
 static void max77729_set_snkcap(struct max77729_usbc_platform_data *usbc_data)
 {
@@ -499,7 +524,7 @@ void max77729_vbus_turn_on_ctrl(struct max77729_usbc_platform_data *usbc_data, b
 	int ret = 0;
 	int count = 5;
 
-	pr_err("enable: %d", enable);
+	pr_debug("enable: %d", enable);
 
 	while (count) {
 		psy_otg = power_supply_get_by_name("otg");
@@ -716,9 +741,13 @@ void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigne
 
 POWER_LIST *usbpd_fetch_pdo(void)
 {
-	struct max77729_pd_data *pd_data = g_usbc_data->pd_data;
+	struct max77729_pd_data *pd_data;
 	POWER_LIST *powerlist = NULL;
 
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return NULL;
+
+	pd_data = g_usbc_data->pd_data;
 	if (g_usbc_data->pd_active) {
 		powerlist = (void *)&pd_data->pd_noti.sink_status.power_list[1];
 	}
@@ -729,6 +758,9 @@ EXPORT_SYMBOL(usbpd_fetch_pdo);
 
 int usbpd_select_pdo_maxim(int pdo, int mv, int ma)
 {
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return -ENODEV;
+
 	return max77729_select_pps(pdo + 1, mv, ma);
 }
 EXPORT_SYMBOL(usbpd_select_pdo_maxim);
@@ -850,7 +882,7 @@ static int max77729_get_chg_info(struct max77729_usbc_platform_data *usbc_data)
 	value.write_data[2] = 0; /*  */
 	value.write_length = 3;
 	value.read_length = 1; /* Result */
-	max77729_usbc_opcode_write(g_usbc_data, &value);
+	max77729_usbc_opcode_write(usbc_data, &value);
 
 	pr_info("OPCODE(0x%02x) W_LENGTH(%d) R_LENGTH(%d)",
 		value.opcode, value.write_length, value.read_length);
