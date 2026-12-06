@@ -77,7 +77,7 @@
 				qcom,mdss-dsi-pre-off-command = [05 01 00 00 0a 00 01 28 05 01 00 00 96 00 01 10];
 				qcom,mdss-dsi-hbm1-on-command = [39 01 00 00 00 00 02 53 e8 39 01 00 00 00 00 03 51 04 ee];
 				qcom,mdss-dsi-hbm2-on-command = [39 01 00 00 00 00 02 53 e8 39 01 00 00 00 00 03 51 07 ff];
-				qcom,mdss-dsi-dispparam-hbm-on-command = [39 01 00 00 00 00 00 02 53 e8 39 01 00 00 00 00 00 03 51 07 ff 01 00 00 00 00 02 f7 0b];
+				qcom,mdss-dsi-dispparam-hbm-on-command = [39 01 00 00 00 00 02 53 e8 39 01 00 00 00 00 03 51 07 ff 39 01 00 00 00 00 02 f7 0b];
 				qcom,mdss-dsi-dispparam-hbm-off-command = [39 01 00 00 00 00 02 53 28 39 01 00 00 00 00 02 f7 0b];
 				qcom,mdss-dsi-doze-hbm-command = [39 01 00 00 00 00 03 51 01 0e];
 				qcom,mdss-dsi-doze-lbm-command = [39 01 00 00 00 00 03 51 00 14];
