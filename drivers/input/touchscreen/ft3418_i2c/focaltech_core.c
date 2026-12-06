@@ -2097,17 +2097,17 @@ static int fts_ts_resume(struct device *dev)
 	if (fts_wait_tp_to_valid(true) < 0)
 		fts_ic_hard_recover(ts_data);
 
-	fts_tp_state_recovery(ts_data);
-
-#if FTS_ESDCHECK_EN
-	fts_esdcheck_resume();
-#endif
-
 	if (ts_data->gesture_mode || ts_data->aod_changed || ts_data->irq_wake_enabled) {
 		ret = fts_gesture_resume(ts_data);
 		if (ret < 0)
 			FTS_ERROR("gesture resume failed: %d", ret);
 	}
+
+	fts_ex_mode_recovery(ts_data);
+
+#if FTS_ESDCHECK_EN
+	fts_esdcheck_resume();
+#endif
 
 	mutex_lock(&ts_data->bus_lock);
 	WRITE_ONCE(ts_data->suspended, false);
