@@ -138,7 +138,7 @@ int nopmi_get_quick_charge_type(struct power_supply *usb_psy)
 		goto out_put_batt;
 	}
 
-	pr_info("battery temp: %d\n", (prop.intval / 10));
+	pr_debug("battery temp: %d\n", (prop.intval / 10));
 	if (prop.intval < 50 || prop.intval >= 480) {
 		if (usb_psy && !is_single_flash) {
 			pr_info("battery temp out-of-range\n");
