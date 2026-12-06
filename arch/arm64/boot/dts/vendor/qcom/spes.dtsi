@@ -16,6 +16,10 @@
 	/delete-property/ qcom,esd-check-enabled;
 };
 
+&dsi_k7_38_0c_0a_video {
+	/delete-property/ qcom,esd-check-enabled;
+};
+
 &qupv3_se2_i2c {
 	synaptics_tcm@20 {
 		status = "disabled";
