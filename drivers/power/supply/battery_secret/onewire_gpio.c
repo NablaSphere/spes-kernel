@@ -72,6 +72,7 @@ static void ow_bus_kref_release(struct kref *ref)
 	struct onewire_bus *bus = container_of(ref, struct onewire_bus, ref);
 
 	WARN_ON(READ_ONCE(bus->priv));
+	mutex_destroy(&bus->lock);
 	kfree(bus);
 }
 
@@ -81,6 +82,7 @@ int onewire_bus_register(struct onewire_bus *bus, const char *name)
 		return -EINVAL;
 
 	strscpy(bus->name, name, sizeof(bus->name));
+	mutex_init(&bus->lock);
 	kref_init(&bus->ref);
 
 	mutex_lock(&ow_bus_mutex);
@@ -207,27 +209,16 @@ static void ow_write_bit(struct onewire_gpio_data *od, u8 bitval)
 	if (bitval)
 		ow_pin_high(od);
 	udelay(10);
+	ow_pin_high(od);
 	local_irq_restore(flags);
 
-	ow_pin_high(od);
 	udelay(6);
 }
 
-/**
- * ops implementations.
- *
- * Each op reads bus->priv with READ_ONCE. If the provider has already called
- * onewire_bus_unregister (which sets priv = NULL), the consumer gets a safe
- * no-op rather than a UAF.
- */
-static u8 ow_ops_reset(struct onewire_bus *bus)
+static u8 ow_reset_locked(struct onewire_gpio_data *od)
 {
-	struct onewire_gpio_data *od = READ_ONCE(bus->priv);
 	unsigned long flags;
 	u8 presence;
-
-	if (!od)
-		return (u8)-ENODEV;
 
 	ow_pin_output(od);
 	ow_pin_low(od);
@@ -243,59 +234,108 @@ static u8 ow_ops_reset(struct onewire_bus *bus)
 	return presence;
 }
 
-static u8 ow_ops_read_byte(struct onewire_bus *bus)
+static u8 ow_read_byte_locked(struct onewire_gpio_data *od)
 {
-	struct onewire_gpio_data *od = READ_ONCE(bus->priv);
-	unsigned long flags;
 	u8 i, value = 0;
 
-	if (!od)
-		return (u8)-ENODEV;
-
-	local_irq_save(flags);
 	for (i = 0; i < 8; i++) {
 		if (ow_read_bit(od))
 			value |= BIT(i);
 	}
-	local_irq_restore(flags);
+
+	return value;
+}
+
+static void ow_write_byte_locked(struct onewire_gpio_data *od, u8 val)
+{
+	u8 i;
+
+	ow_pin_output(od);
+	for (i = 0; i < 8; i++)
+		ow_write_bit(od, (val >> i) & 0x01);
+}
+
+/**
+ * ops implementations.
+ *
+ * Each op locks bus->lock and reads bus->priv with READ_ONCE. If the provider
+ * has already cleared bus->priv during remove, the consumer gets a safe no-op
+ * rather than a UAF.
+ */
+static u8 ow_ops_reset(struct onewire_bus *bus)
+{
+	struct onewire_gpio_data *od;
+	u8 presence;
+
+	mutex_lock(&bus->lock);
+	od = READ_ONCE(bus->priv);
+	if (!od) {
+		mutex_unlock(&bus->lock);
+		return (u8)-ENODEV;
+	}
+
+	presence = ow_reset_locked(od);
+	mutex_unlock(&bus->lock);
+
+	return presence;
+}
+
+static u8 ow_ops_read_byte(struct onewire_bus *bus)
+{
+	struct onewire_gpio_data *od;
+	u8 value;
+
+	mutex_lock(&bus->lock);
+	od = READ_ONCE(bus->priv);
+	if (!od) {
+		mutex_unlock(&bus->lock);
+		return (u8)-ENODEV;
+	}
+
+	value = ow_read_byte_locked(od);
+	mutex_unlock(&bus->lock);
 
 	return value;
 }
 
 static void ow_ops_write_byte(struct onewire_bus *bus, u8 val)
 {
-	struct onewire_gpio_data *od = READ_ONCE(bus->priv);
-	unsigned long flags;
-	u8 i;
+	struct onewire_gpio_data *od;
 
-	if (!od)
+	mutex_lock(&bus->lock);
+	od = READ_ONCE(bus->priv);
+	if (!od) {
+		mutex_unlock(&bus->lock);
 		return;
+	}
 
-	ow_pin_output(od);
-	local_irq_save(flags);
-	for (i = 0; i < 8; i++)
-		ow_write_bit(od, (val >> i) & 0x01);
-	local_irq_restore(flags);
+	ow_write_byte_locked(od, val);
+	mutex_unlock(&bus->lock);
 }
 
 static void ow_ops_software_reset(struct onewire_bus *bus)
 {
-	struct onewire_gpio_data *od = READ_ONCE(bus->priv);
+	struct onewire_gpio_data *od;
 	unsigned long flags;
 
-	if (!od)
+	mutex_lock(&bus->lock);
+	od = READ_ONCE(bus->priv);
+	if (!od) {
+		mutex_unlock(&bus->lock);
 		return;
+	}
 
 	ow_pin_output(od);
 	ow_pin_low(od);
-	local_irq_save(flags);
 	udelay(480);
+	local_irq_save(flags);
 	ow_pin_high(od);
 	ow_pin_input(od);
 	udelay(70);
 	(void)ow_pin_read(od);
 	local_irq_restore(flags);
 	udelay(410);
+	mutex_unlock(&bus->lock);
 }
 
 static const struct onewire_bus_ops ow_gpio_bus_ops = {
@@ -319,18 +359,24 @@ static ssize_t ow_gpio_store(struct device *dev,
 			     const char *buf, size_t count)
 {
 	struct onewire_gpio_data *od = dev_get_drvdata(dev);
-	struct onewire_bus tmp_bus = {
-		.ops = &ow_gpio_bus_ops,
-		.priv = od,
-	};
+	struct onewire_bus *bus = READ_ONCE(od->bus);
 	u8 rom_id[8] = {};
 	u8 result;
 	u8 i;
 	int val, ret;
 
+	if (!bus)
+		return -ENODEV;
+
 	ret = kstrtoint(buf, 10, &val);
 	if (ret)
 		return ret;
+
+	mutex_lock(&bus->lock);
+	if (!READ_ONCE(bus->priv)) {
+		mutex_unlock(&bus->lock);
+		return -ENODEV;
+	}
 
 	switch (val) {
 	case 0:
@@ -350,7 +396,7 @@ static ssize_t ow_gpio_store(struct device *dev,
 		pr_info("pin: INPUT\n");
 		break;
 	case 4:
-		result = ow_ops_reset(&tmp_bus);
+		result = ow_reset_locked(od);
 		pr_info("ow_reset: %s (0x%02x)\n",
 			result ? "no device" : "present", result);
 		break;
@@ -363,22 +409,24 @@ static ssize_t ow_gpio_store(struct device *dev,
 		pr_info("write_bit: 1\n");
 		break;
 	case 7:
-		result = ow_ops_reset(&tmp_bus);
+		result = ow_reset_locked(od);
 		pr_info("ow_reset: %s (0x%02x)\n",
 			result ? "no device" : "present", result);
-		ow_ops_write_byte(&tmp_bus, 0x33);
+		ow_write_byte_locked(od, 0x33);
 		for (i = 0; i < 8; i++)
-			rom_id[i] = ow_ops_read_byte(&tmp_bus);
+			rom_id[i] = ow_read_byte_locked(od);
 		pr_info("RomID = %8phC\n", rom_id);
 		break;
 	default:
+		mutex_unlock(&bus->lock);
 		return -EINVAL;
 	}
 
+	mutex_unlock(&bus->lock);
 	return count;
 }
 
-static DEVICE_ATTR(ow_gpio, 0660, ow_gpio_show, ow_gpio_store);
+static DEVICE_ATTR(ow_gpio, 0600, ow_gpio_show, ow_gpio_store);
 
 static int onewire_gpio_parse_dt(struct device *dev,
 				 struct onewire_gpio_data *od)
@@ -425,7 +473,7 @@ static int onewire_gpio_pinctrl_init(struct onewire_gpio_data *od)
 
 	od->ow_gpio_pinctrl = devm_pinctrl_get(&od->pdev->dev);
 	if (IS_ERR_OR_NULL(od->ow_gpio_pinctrl)) {
-		ret = PTR_ERR(od->ow_gpio_pinctrl);
+		ret = PTR_ERR_OR_ZERO(od->ow_gpio_pinctrl) ?: -ENODEV;
 		pr_err("devm_pinctrl_get: %d\n", ret);
 		od->ow_gpio_pinctrl = NULL;
 		return ret;
@@ -434,7 +482,7 @@ static int onewire_gpio_pinctrl_init(struct onewire_gpio_data *od)
 	od->pinctrl_state_active =
 		pinctrl_lookup_state(od->ow_gpio_pinctrl, "onewire_active");
 	if (IS_ERR_OR_NULL(od->pinctrl_state_active)) {
-		ret = PTR_ERR(od->pinctrl_state_active);
+		ret = PTR_ERR_OR_ZERO(od->pinctrl_state_active) ?: -ENODEV;
 		pr_err("lookup onewire_active: %d\n", ret);
 		return ret;
 	}
@@ -442,7 +490,7 @@ static int onewire_gpio_pinctrl_init(struct onewire_gpio_data *od)
 	od->pinctrl_state_sleep =
 		pinctrl_lookup_state(od->ow_gpio_pinctrl, "onewire_sleep");
 	if (IS_ERR_OR_NULL(od->pinctrl_state_sleep)) {
-		ret = PTR_ERR(od->pinctrl_state_sleep);
+		ret = PTR_ERR_OR_ZERO(od->pinctrl_state_sleep) ?: -ENODEV;
 		pr_err("lookup onewire_sleep: %d\n", ret);
 		return ret;
 	}
@@ -560,7 +608,7 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 		goto err_remove_link;
 	}
 
-	od->bus = bus;
+	WRITE_ONCE(od->bus, bus);
 	pr_info("success\n");
 	return 0;
 
@@ -584,18 +632,20 @@ static int onewire_gpio_remove(struct platform_device *pdev)
 	if (!od)
 		goto out;
 
-	if (od->bus) {
-		bus = od->bus;
-		od->bus = NULL;
-		WRITE_ONCE(bus->priv, NULL);
-		onewire_bus_unregister(bus);
-	}
-
 	if (od->dev) {
 		sysfs_remove_link(&od->dev->kobj, "pltdev");
 		sysfs_remove_file(&od->dev->kobj, &dev_attr_ow_gpio.attr);
 		device_destroy(onewire_class, MKDEV(onewire_major, 0));
 		od->dev = NULL;
+	}
+
+	if (od->bus) {
+		bus = od->bus;
+		WRITE_ONCE(od->bus, NULL);
+		mutex_lock(&bus->lock);
+		WRITE_ONCE(bus->priv, NULL);
+		mutex_unlock(&bus->lock);
+		onewire_bus_unregister(bus);
 	}
 
 	if (gpio_is_valid(od->ow_gpio))
