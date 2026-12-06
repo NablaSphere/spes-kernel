@@ -169,8 +169,8 @@ static int usbpd_send_vdm(void *data, unsigned char cmd, const uint8_t *buf, siz
 		break;
 	}
 
-	max77729_send_vdm_write_message(SendMSG);
 	reinit_completion(&usbpd_data->uvdm_longpacket_out_wait);
+	max77729_send_vdm_write_message(SendMSG);
 	/* Wait Response*/
 	time_left =
 		wait_for_completion_interruptible_timeout(&usbpd_data->uvdm_longpacket_out_wait,
@@ -727,12 +727,11 @@ static void max77729_get_srccap_message(struct max77729_usbc_platform_data *usbp
 {
 	usbc_cmd_data write_data;
 
-	max77729_usbc_clear_queue(usbpd_data);
 	init_usbc_cmd_data(&write_data);
 	write_data.opcode = 0x31;
 	write_data.write_data[0] = 0;
 	write_data.write_length = 0x1;
-	write_data.read_length = 28;
+	write_data.read_length = 31;
 	max77729_usbc_opcode_write(usbpd_data, &write_data);
 }
 
@@ -2407,11 +2406,18 @@ void max77729_usbc_opcode_write_immediately(struct max77729_usbc_platform_data *
 	init_usbc_cmd_data(&current_cmd);
 
 	if (front_usbc_cmd(cmd_queue, &current_cmd)) {
-		if (usbc_data->opcode_stamp != 0 && current_cmd.opcode == OPCODE_NONE) {
-			usbc_data->opcode_stamp = 0;
-			msg_maxim("before enqueue to front, dequeue response data");
-			max77729_usbc_dequeue_queue(usbc_data);
-			wait_response_flag = 1;
+		if (current_cmd.opcode == OPCODE_NONE) {
+			if (usbc_data->opcode_stamp != 0 &&
+			    time_after(jiffies,
+				       usbc_data->opcode_stamp + MAX77729_MAX_APDCMD_TIME)) {
+				usbc_data->opcode_stamp = 0;
+				msg_maxim("before enqueue to front, dequeue timed-out response data");
+				max77729_usbc_dequeue_queue(usbc_data);
+			} else {
+				msg_maxim("before enqueue to front, dequeue response data");
+				max77729_usbc_dequeue_queue(usbc_data);
+				wait_response_flag = 1;
+			}
 		}
 	}
 
@@ -3562,8 +3568,6 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_free_cc_irqs;
 
-	max77729_write_reg(usbc_data->muic, REG_PD_INT_M, 0x1C);
-	max77729_write_reg(usbc_data->muic, REG_VDM_INT_M, 0xFF);
 	max77729_init_opcode(usbc_data, 1); //harry change it for alt mode enable
 	/* turn on the VBUS automatically. */
 	max77729->cc_booting_complete = 1;
