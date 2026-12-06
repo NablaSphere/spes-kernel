@@ -55,13 +55,6 @@
 #define FTS_I2C_VTG_MAX_UV	1800000
 #endif
 
-//enable 'check touch vendor' feature
-#define CHECK_TOUCH_VENDOR
-
-#ifdef CHECK_TOUCH_VENDOR
-extern char mtkfb_lcm_name[256];
-#endif
-
 /*****************************************************************************
  * Global variable or extern global variabls/functions
  *****************************************************************************/
@@ -1211,6 +1204,28 @@ err_power_on:
 	return ret;
 }
 
+static int fts_power_source_exit(struct fts_ts_data *ts_data)
+{
+	if (!ts_data)
+		return -EINVAL;
+
+	fts_power_source_ctrl(ts_data, 0);
+
+#if FTS_PINCTRL_EN
+	fts_pinctrl_select_release(ts_data);
+#endif
+
+	if (!IS_ERR_OR_NULL(ts_data->vcc_i2c)) {
+		regulator_put(ts_data->vcc_i2c);
+		ts_data->vcc_i2c = NULL;
+	}
+
+	if (gpio_is_valid(ts_data->pdata->avdd_gpio))
+		gpio_free(ts_data->pdata->avdd_gpio);
+
+	return 0;
+}
+
 static int fts_power_source_init(struct fts_ts_data *ts_data)
 {
 	int ret = 0;
@@ -1250,32 +1265,12 @@ static int fts_power_source_init(struct fts_ts_data *ts_data)
 
 	ts_data->power_disabled = true;
 	ret = fts_power_source_ctrl(ts_data, 1);
-	if (ret)
+	if (ret) {
 		FTS_ERROR("fail to enable power: %d", ret);
-
-	return ret;
-}
-
-static int fts_power_source_exit(struct fts_ts_data *ts_data)
-{
-	if (!ts_data)
-		return -EINVAL;
-
-	fts_power_source_ctrl(ts_data, 0);
-
-#if FTS_PINCTRL_EN
-	fts_pinctrl_select_release(ts_data);
-#endif
-
-	if (!IS_ERR_OR_NULL(ts_data->vcc_i2c)) {
-		regulator_put(ts_data->vcc_i2c);
-		ts_data->vcc_i2c = NULL;
+		fts_power_source_exit(ts_data);
 	}
 
-	if (gpio_is_valid(ts_data->pdata->avdd_gpio))
-		gpio_free(ts_data->pdata->avdd_gpio);
-
-	return 0;
+	return ret;
 }
 
 static int fts_power_source_suspend(struct fts_ts_data *ts_data)
@@ -2454,10 +2449,8 @@ static int __init fts_ts_init(void)
 {
 	int ret = 0;
 
-#ifdef CHECK_TOUCH_VENDOR
 	/* check TP vendor */
 	FTS_INFO("TP info: [Vendor]samsung [IC]ft3418");
-#endif
 
 	ret = i2c_add_driver(&fts_ts_driver);
 	if (ret)
