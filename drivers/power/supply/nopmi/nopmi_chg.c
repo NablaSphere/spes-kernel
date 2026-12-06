@@ -138,6 +138,7 @@ static int nopmi_set_prop_system_temp_level(struct nopmi_chg *nopmi_chg,
 					    const union power_supply_propval *val)
 {
 	int rc = 0;
+	int level;
 	bool want_icl_disabled;
 	int want_fcc_ma;
 
@@ -150,20 +151,19 @@ static int nopmi_set_prop_system_temp_level(struct nopmi_chg *nopmi_chg,
 	    (u32)val->intval >= (u32)nopmi_chg->thermal_levels)
 		return -EINVAL;
 
-	if (val->intval == nopmi_chg->system_temp_level)
+	level = val->intval;
+	if (level == nopmi_chg->system_temp_level)
 		return 0;
 
-	nopmi_chg->system_temp_level = val->intval;
-	if (nopmi_chg->system_temp_level == (nopmi_chg->thermal_levels - 1)) {
+	if (level == (nopmi_chg->thermal_levels - 1)) {
 		want_icl_disabled = true;
 		want_fcc_ma = 0;
 	} else {
 		want_icl_disabled = false;
-		if (nopmi_chg->system_temp_level == 0)
+		if (level == 0)
 			want_fcc_ma = 0;
 		else
-			want_fcc_ma =
-				nopmi_chg->thermal_mitigation[nopmi_chg->system_temp_level] / 1000;
+			want_fcc_ma = nopmi_chg->thermal_mitigation[level] / 1000;
 	}
 
 	// Vote ICL only if target state changed
@@ -192,6 +192,7 @@ static int nopmi_set_prop_system_temp_level(struct nopmi_chg *nopmi_chg,
 		return rc;
 	}
 
+	nopmi_chg->system_temp_level = level;
 	return 0;
 }
 
@@ -488,11 +489,14 @@ static int nopmi_init_batt_psy(struct nopmi_chg *chg)
 	batt_cfg.of_node = chg->dev->of_node;
 	batt_cfg.num_supplicants = 0;
 
-	chg->batt_psy = devm_power_supply_register(chg->dev,
-						   &batt_psy_desc, &batt_cfg);
+	chg->batt_psy = power_supply_register(chg->dev,
+					      &batt_psy_desc, &batt_cfg);
 	if (IS_ERR(chg->batt_psy)) {
+		int rc = PTR_ERR(chg->batt_psy);
+
+		chg->batt_psy = NULL;
 		pr_err("Couldn't register battery power supply\n");
-		return PTR_ERR(chg->batt_psy);
+		return rc;
 	}
 
 	return 0;
@@ -614,7 +618,7 @@ static int nopmi_usb_get_prop(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
-		if (nopmi_chg->real_type > 0)
+		if (nopmi_chg->real_type > 0 || nopmi_chg->pd_active > 0)
 			val->intval = 1;
 		else
 			val->intval = 0;
@@ -636,9 +640,12 @@ static int nopmi_usb_get_prop(struct power_supply *psy,
 
 		if (val->intval != nopmi_chg->last_usb_online) {
 			nopmi_chg->last_usb_online = val->intval;
-			WRITE_ONCE(nopmi_chg->is_awake, val->intval);
-			queue_delayed_work(nopmi_chg->usb_online_wq,
-					   &nopmi_chg->usb_online_work, msecs_to_jiffies(100));
+			if (!READ_ONCE(nopmi_chg->removing)) {
+				WRITE_ONCE(nopmi_chg->is_awake, val->intval);
+				queue_delayed_work(nopmi_chg->usb_online_wq,
+						   &nopmi_chg->usb_online_work,
+						   msecs_to_jiffies(100));
+			}
 		}
 		ret = 0;
 		break;
@@ -751,6 +758,10 @@ static int nopmi_usb_set_prop(struct power_supply *psy,
 		nopmi_chg->real_type = val->intval;
 		ret = 0;
 		break;
+	case POWER_SUPPLY_PROP_PD_ACTIVE:
+		nopmi_chg->pd_active = val->intval;
+		ret = 0;
+		break;
 	default:
 		break;
 	}
@@ -814,11 +825,14 @@ static int nopmi_init_usb_psy(struct nopmi_chg *chg)
 	usb_cfg.of_node = chg->dev->of_node;
 	usb_cfg.num_supplicants = 0;
 
-	chg->usb_psy = devm_power_supply_register(chg->dev,
-						  &usb_psy_desc, &usb_cfg);
+	chg->usb_psy = power_supply_register(chg->dev,
+					     &usb_psy_desc, &usb_cfg);
 	if (IS_ERR(chg->usb_psy)) {
+		int rc = PTR_ERR(chg->usb_psy);
+
+		chg->usb_psy = NULL;
 		pr_err("Couldn't register USB power supply\n");
-		return PTR_ERR(chg->usb_psy);
+		return rc;
 	}
 
 	return 0;
@@ -1141,7 +1155,8 @@ static void nopmi_cv_step_monitor(struct nopmi_chg *nopmi_chg)
 	union power_supply_propval pval = {0, };
 	int rc = 0;
 	int batt_curr = 0, batt_volt = 0, batt_cycle = 0;
-	u32 i = 0, stepdown = 0, final_fcc = 0, vote_fcc = 0;
+	int final_fcc = 0, vote_fcc = 0;
+	u32 i = 0, stepdown = 0;
 	struct step_config *pcc_cv_step_config;
 	u32 step_table_max;
 
@@ -1172,8 +1187,8 @@ static void nopmi_cv_step_monitor(struct nopmi_chg *nopmi_chg)
 	}
 	batt_cycle = pval.intval;
 
-	pr_info("batt_volt: %d, batt_curr: %d, batt_cycle: %d\n",
-		batt_volt, batt_curr, batt_cycle);
+	pr_debug("batt_volt: %d, batt_curr: %d, batt_cycle: %d\n",
+		 batt_volt, batt_curr, batt_cycle);
 
 	if (batt_cycle > 100)
 		pcc_cv_step_config = cc_cv_step1_config;
@@ -1212,18 +1227,21 @@ static void nopmi_cv_step_monitor(struct nopmi_chg *nopmi_chg)
 		return;
 
 	final_fcc = get_effective_result(nopmi_chg->fcc_votable);
+	if (final_fcc <= 0 || final_fcc <= pcc_cv_step_config[i].curr_lim)
+		return;
+
 	vote_fcc = (final_fcc - pcc_cv_step_config[i].curr_lim < STEP_DOWN_CURR_MA) ?
 			pcc_cv_step_config[i].curr_lim : final_fcc - STEP_DOWN_CURR_MA;
 
 	if (nopmi_chg->last_vote_fcc == vote_fcc) {
-		pr_debug("skip cccv vote: last=%u, new=%u\n",
+		pr_debug("skip cccv vote: last=%d, new=%d\n",
 			 nopmi_chg->last_vote_fcc, vote_fcc);
 		return;
 	}
 
 	vote(nopmi_chg->fcc_votable, CC_CV_STEP_VOTER, true, vote_fcc);
 	nopmi_chg->last_vote_fcc = vote_fcc;
-	pr_info("step table: %d, cccv_step vote_fcc: %dmA, stepdown: %d, final_fcc: %dmA\n",
+	pr_info("step table: %u, cccv_step vote_fcc: %dmA, stepdown: %u, final_fcc: %dmA\n",
 		i, vote_fcc, stepdown, final_fcc);
 }
 
@@ -1249,10 +1267,18 @@ static void nopmi_usb_online_workfunc(struct work_struct *work)
 {
 	struct nopmi_chg *nopmi_chg =
 		container_of(work, struct nopmi_chg, usb_online_work.work);
-	bool en = READ_ONCE(nopmi_chg->is_awake);
+	struct power_supply *usb_psy;
+	bool en;
+
+	if (READ_ONCE(nopmi_chg->removing))
+		return;
+
+	usb_psy = READ_ONCE(nopmi_chg->usb_psy);
+	en = READ_ONCE(nopmi_chg->is_awake);
 
 	pr_info("USB %s\n", en ? "connected" : "disconnected");
-	power_supply_changed(nopmi_chg->usb_psy);
+	if (usb_psy)
+		power_supply_changed(usb_psy);
 	nopmi_chg_handle_workfunc(nopmi_chg, en);
 }
 
@@ -1288,6 +1314,7 @@ static void nopmi_chg_workfunc(struct work_struct *work)
 static int nopmi_chg_probe(struct platform_device *pdev)
 {
 	struct nopmi_chg *nopmi_chg;
+	bool jeita_inited = false;
 	int rc;
 	static int probe_cnt;
 
@@ -1376,7 +1403,7 @@ static int nopmi_chg_probe(struct platform_device *pdev)
 	rc = nopmi_init_usb_psy(nopmi_chg);
 	if (rc < 0) {
 		pr_err("Couldn't initialize usb psy, rc=%d\n", rc);
-		goto err_destroy_wq;
+		goto err_unreg_psy;
 	}
 
 	nopmi_chg->fcc_votable = find_votable("FCC");
@@ -1390,15 +1417,16 @@ static int nopmi_chg_probe(struct platform_device *pdev)
 	rc = nopmi_chg_jeita_init(nopmi_chg);
 	if (rc < 0) {
 		pr_err("jeita init failed: %d\n", rc);
-		goto err_wake;
+		goto err_unreg_psy;
 	}
+	jeita_inited = true;
 
 	if (nopmi_get_charger_ic_type() != NOPMI_CHARGER_IC_NONE &&
 	    nopmi_get_charger_ic_type() != NOPMI_CHARGER_IC_MAX) {
 		rc = device_init_wakeup(nopmi_chg->dev, true);
 		if (rc) {
 			pr_err("device_init_wakeup failed, rc=%d\n", rc);
-			goto err_wake;
+			goto err_unreg_psy;
 		}
 	}
 
@@ -1406,8 +1434,34 @@ static int nopmi_chg_probe(struct platform_device *pdev)
 	pr_info("probe success\n");
 	return 0;
 
-err_wake:
-	nopmi_chg_jeita_deinit(nopmi_chg);
+err_unreg_psy:
+	WRITE_ONCE(nopmi_chg->removing, true);
+	WRITE_ONCE(nopmi_chg->is_awake, 0);
+	cancel_delayed_work_sync(&nopmi_chg->usb_online_work);
+	cancel_delayed_work_sync(&nopmi_chg->cv_step_monitor_work);
+	cancel_delayed_work_sync(&nopmi_chg->nopmi_chg_work);
+	if (jeita_inited)
+		stop_nopmi_chg_jeita_workfunc(nopmi_chg);
+	if (nopmi_chg->usb_psy) {
+		struct power_supply *usb_psy = nopmi_chg->usb_psy;
+
+		WRITE_ONCE(nopmi_chg->usb_psy, NULL);
+		power_supply_unregister(usb_psy);
+	}
+	if (nopmi_chg->batt_psy) {
+		struct power_supply *batt_psy = nopmi_chg->batt_psy;
+
+		WRITE_ONCE(nopmi_chg->batt_psy, NULL);
+		power_supply_unregister(batt_psy);
+	}
+	cancel_delayed_work_sync(&nopmi_chg->usb_online_work);
+	destroy_workqueue(nopmi_chg->usb_online_wq);
+	nopmi_chg->usb_online_wq = NULL;
+	cancel_delayed_work_sync(&nopmi_chg->cv_step_monitor_work);
+	cancel_delayed_work_sync(&nopmi_chg->nopmi_chg_work);
+	if (jeita_inited)
+		nopmi_chg_jeita_deinit(nopmi_chg);
+	goto err_put_cp;
 err_destroy_wq:
 	destroy_workqueue(nopmi_chg->usb_online_wq);
 err_put_cp:
@@ -1432,19 +1486,37 @@ static int nopmi_chg_remove(struct platform_device *pdev)
 	if (!nopmi_chg)
 		return 0;
 
+	WRITE_ONCE(nopmi_chg->removing, true);
+	WRITE_ONCE(nopmi_chg->is_awake, 0);
+	cancel_delayed_work_sync(&nopmi_chg->usb_online_work);
+	cancel_delayed_work_sync(&nopmi_chg->cv_step_monitor_work);
+	cancel_delayed_work_sync(&nopmi_chg->nopmi_chg_work);
+	stop_nopmi_chg_jeita_workfunc(nopmi_chg);
+
+	if (nopmi_chg->usb_psy) {
+		struct power_supply *usb_psy = nopmi_chg->usb_psy;
+
+		WRITE_ONCE(nopmi_chg->usb_psy, NULL);
+		power_supply_unregister(usb_psy);
+	}
+	if (nopmi_chg->batt_psy) {
+		struct power_supply *batt_psy = nopmi_chg->batt_psy;
+
+		WRITE_ONCE(nopmi_chg->batt_psy, NULL);
+		power_supply_unregister(batt_psy);
+	}
+
 	cancel_delayed_work_sync(&nopmi_chg->usb_online_work);
 	destroy_workqueue(nopmi_chg->usb_online_wq);
+	nopmi_chg->usb_online_wq = NULL;
 
 	cancel_delayed_work_sync(&nopmi_chg->cv_step_monitor_work);
 	cancel_delayed_work_sync(&nopmi_chg->nopmi_chg_work);
-	nopmi_cv_step_monitor(nopmi_chg);
-	stop_nopmi_chg_jeita_workfunc(nopmi_chg);
+	nopmi_chg_jeita_deinit(nopmi_chg);
 
 	if (nopmi_get_charger_ic_type() != NOPMI_CHARGER_IC_NONE &&
 	    nopmi_get_charger_ic_type() != NOPMI_CHARGER_IC_MAX)
 		device_init_wakeup(nopmi_chg->dev, false);
-
-	nopmi_chg_jeita_deinit(nopmi_chg);
 
 	if (nopmi_chg->cp_psy)
 		power_supply_put(nopmi_chg->cp_psy);

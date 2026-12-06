@@ -1018,7 +1018,7 @@ static int sc8551_set_adc_scan(struct sc8551 *sc, int channel, bool enable)
 	u8 shift;
 	u8 val;
 
-	if (channel > ADC_MAX_NUM)
+	if (channel < 0 || channel >= ADC_MAX_NUM)
 		return -EINVAL;
 
 	if (channel == ADC_IBUS) {
@@ -1712,7 +1712,7 @@ static ssize_t registers_store(struct device *dev,
 	unsigned long reg_ul;
 	unsigned long val_ul;
 	int ret;
-	char *p;
+	char *p, *reg_str;
 
 	if (!sc)
 		return -ENODEV;
@@ -1723,15 +1723,19 @@ static ssize_t registers_store(struct device *dev,
 	memcpy(tmp, buf, count);
 	tmp[count] = '\0';
 
-	ret = kstrtoul(tmp, 0, &reg_ul);
+	reg_str = skip_spaces(tmp);
+	p = reg_str;
+	while (*p && !isspace(*p))
+		p++;
+	if (!*p)
+		return -EINVAL;
+	*p++ = '\0';
+
+	ret = kstrtoul(reg_str, 0, &reg_ul);
 	if (ret)
 		return -EINVAL;
 
-	p = tmp;
-	while (*p && !isspace(*p))
-		p++;
-	while (*p && isspace(*p))
-		p++;
+	p = strim(p);
 	if (!*p)
 		return -EINVAL;
 
@@ -1907,20 +1911,23 @@ static int sc8551_charger_set_property(struct power_supply *psy,
 				       const union power_supply_propval *val)
 {
 	struct sc8551 *sc = power_supply_get_drvdata(psy);
+	int ret = 0;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		sc8551_enable_charge(sc, val->intval);
-		sc8551_check_charge_enabled(sc, &sc->charge_enabled);
+		ret = sc8551_enable_charge(sc, val->intval);
+		if (ret < 0)
+			return ret;
+		ret = sc8551_check_charge_enabled(sc, &sc->charge_enabled);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
-		sc8551_set_present(sc, !!val->intval);
+		ret = sc8551_set_present(sc, !!val->intval);
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int sc8551_charger_is_writeable(struct power_supply *psy,
@@ -1963,11 +1970,14 @@ static int sc8551_psy_register(struct sc8551 *sc)
 	sc->psy_desc.set_property = sc8551_charger_set_property;
 	sc->psy_desc.property_is_writeable = sc8551_charger_is_writeable;
 
-	sc->fc2_psy = devm_power_supply_register(sc->dev,
-						 &sc->psy_desc, &sc_psy_config);
+	sc->fc2_psy = power_supply_register(sc->dev,
+					    &sc->psy_desc, &sc_psy_config);
 	if (IS_ERR(sc->fc2_psy)) {
+		int ret = PTR_ERR(sc->fc2_psy);
+
+		sc->fc2_psy = NULL;
 		sc_err("failed to register fc2_psy\n");
-		return PTR_ERR(sc->fc2_psy);
+		return ret;
 	}
 
 	sc_info("%s power supply register successfully\n", sc->psy_desc.name);
@@ -1978,6 +1988,10 @@ static int sc8551_psy_register(struct sc8551 *sc)
 static void sc8551_psy_unregister(struct sc8551 *sc)
 {
 	sc_info("start unregister\n");
+	if (sc->fc2_psy) {
+		power_supply_unregister(sc->fc2_psy);
+		sc->fc2_psy = NULL;
+	}
 }
 
 static void sc8551_check_alarm_status(struct sc8551 *sc)
@@ -2151,6 +2165,9 @@ static irqreturn_t sc8551_thread_irq(int irq, void *data)
 	mutex_unlock(&sc->irq_complete);
 	atomic_set(&sc->irq_pending, 0);
 
+	if (sc->fc2_psy)
+		power_supply_changed(sc->fc2_psy);
+
 out_relax:
 	__pm_relax(sc->sc_ws);
 	return IRQ_HANDLED;
@@ -2249,23 +2266,24 @@ static int sc8551_charger_probe(struct i2c_client *client,
 		goto err_out;
 	}
 
-	ret = sc8551_psy_register(sc);
-	if (ret) {
-		pr_err("[sc8551_chg]: %s: psy_register failed: %d\n", __func__, ret);
-		goto err_out;
-	}
-
 	sc->sc_ws = wakeup_source_register(NULL, "sc8551_ws");
 	if (IS_ERR_OR_NULL(sc->sc_ws)) {
 		ret = IS_ERR(sc->sc_ws) ? PTR_ERR(sc->sc_ws) : -ENOMEM;
+		sc->sc_ws = NULL;
 		pr_err("[sc8551_chg]: %s: wakeup_source_register failed: %d\n", __func__, ret);
-		goto err_unreg_psy;
+		goto err_out;
+	}
+
+	ret = sc8551_psy_register(sc);
+	if (ret) {
+		pr_err("[sc8551_chg]: %s: psy_register failed: %d\n", __func__, ret);
+		goto err_unreg_ws;
 	}
 
 	ret = sysfs_create_group(&sc->dev->kobj, &sc8551_attr_group);
 	if (ret) {
 		pr_err("[sc8551_chg]: %s: failed to create sysfs group: %d\n", __func__, ret);
-		goto err_unreg_ws;
+		goto err_unreg_psy;
 	}
 
 	ret = devm_request_threaded_irq(sc->dev, irqn,
@@ -2286,13 +2304,13 @@ static int sc8551_charger_probe(struct i2c_client *client,
 
 err_remove_sysfs:
 	sysfs_remove_group(&sc->dev->kobj, &sc8551_attr_group);
+err_unreg_psy:
+	sc8551_psy_unregister(sc);
 err_unreg_ws:
 	if (sc->sc_ws) {
 		wakeup_source_unregister(sc->sc_ws);
 		sc->sc_ws = NULL;
 	}
-err_unreg_psy:
-	sc8551_psy_unregister(sc);
 err_out:
 	mutex_destroy(&sc->irq_complete);
 	mutex_destroy(&sc->adc_lock);
@@ -2310,21 +2328,29 @@ static int sc8551_charger_remove(struct i2c_client *client)
 	if (!sc)
 		return 0;
 
-	sc8551_enable_adc(sc, false);
+	mutex_lock(&sc->irq_complete);
+	atomic_set(&sc->shutting_down, 1);
+	if (sc->irq && !atomic_read(&sc->irq_disabled)) {
+		disable_irq_nosync(sc->irq);
+		atomic_set(&sc->irq_disabled, 1);
+	}
+	mutex_unlock(&sc->irq_complete);
+
 	if (sc->irq) {
 		disable_irq_wake(sc->irq);
-		disable_irq(sc->irq);
 		synchronize_irq(sc->irq);
+		devm_free_irq(sc->dev, sc->irq, sc);
+		sc->irq = 0;
 	}
 
+	sc8551_enable_adc(sc, false);
 	sysfs_remove_group(&sc->dev->kobj, &sc8551_attr_group);
+	sc8551_psy_unregister(sc);
 
 	if (sc->sc_ws) {
 		wakeup_source_unregister(sc->sc_ws);
 		sc->sc_ws = NULL;
 	}
-
-	sc8551_psy_unregister(sc);
 
 	mutex_destroy(&sc->irq_complete);
 	mutex_destroy(&sc->adc_lock);
@@ -2343,12 +2369,15 @@ static void sc8551_charger_shutdown(struct i2c_client *client)
 
 	mutex_lock(&sc->irq_complete);
 	atomic_set(&sc->shutting_down, 1);
+	if (sc->irq && !atomic_read(&sc->irq_disabled)) {
+		disable_irq_nosync(sc->irq);
+		atomic_set(&sc->irq_disabled, 1);
+	}
 	mutex_unlock(&sc->irq_complete);
 
 	sc8551_enable_adc(sc, false);
 	if (sc->irq) {
 		disable_irq_wake(sc->irq);
-		disable_irq(sc->irq);
 		synchronize_irq(sc->irq);
 	}
 }
@@ -2366,10 +2395,12 @@ static int sc8551_suspend(struct device *dev)
 	if (!sc)
 		return 0;
 
+	mutex_lock(&sc->irq_complete);
 	atomic_set(&sc->resume_completed, 0);
+	mutex_unlock(&sc->irq_complete);
 	synchronize_irq(sc->irq);
 
-	pr_info("[sc8551_chg]: %s: Suspend successfully!\n", __func__);
+	pr_debug("[sc8551_chg]: %s: Suspend successfully!\n", __func__);
 	return 0;
 }
 
@@ -2397,20 +2428,20 @@ static int sc8551_resume(struct device *dev)
 	if (!sc)
 		return 0;
 
-	/* Makesure mem operand is done before storing resume_completed */
-	smp_wmb();
+	mutex_lock(&sc->irq_complete);
 	atomic_set(&sc->resume_completed, 1);
 
-	if (atomic_read(&sc->irq_disabled)) {
+	if (atomic_read(&sc->irq_disabled) && !atomic_read(&sc->shutting_down)) {
 		enable_irq(sc->irq);
 		atomic_set(&sc->irq_disabled, 0);
 	}
+	mutex_unlock(&sc->irq_complete);
 
 	atomic_set(&sc->irq_pending, 0);
 	if (sc->fc2_psy)
 		power_supply_changed(sc->fc2_psy);
 
-	pr_info("[sc8551_chg]: %s: Resume successfully!\n", __func__);
+	pr_debug("[sc8551_chg]: %s: Resume successfully!\n", __func__);
 	return 0;
 }
 

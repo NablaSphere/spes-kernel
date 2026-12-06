@@ -87,6 +87,7 @@ struct nopmi_chg {
 	int last_batt_status;
 	int last_usb_online;
 	u8 is_awake;
+	bool removing;
 
 	u32 *thermal_mitigation;
 	int thermal_levels;
