@@ -57,10 +57,7 @@ static inline bool ksu_has_manager(void)
 #define KSU_INVALID_APPID -1
 extern u16 ksu_last_manager_appid;
 
-static inline void ksu_mark_manager(u32 uid)
-{
-    ksu_last_manager_appid = uid % PER_USER_RANGE;
-}
+extern void ksu_mark_manager(u32 uid);
 
 extern bool is_manager(void);
 bool ksu_is_manager_appid(u16 appid);
