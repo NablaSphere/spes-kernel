@@ -1,5 +1,7 @@
 #include <linux/types.h>
 
+#include "avc.h"
+#include "objsec.h"
 #include "supercall/internal.h"
 #include "manager/manager_identity.h"
 #include "policy/allowlist.h"
@@ -14,6 +16,24 @@ bool only_manager(void)
 bool only_root(void)
 {
     return ksu_get_uid_t(current_uid()) == 0;
+}
+
+bool ksu_require_load_policy_perm(void)
+{
+    struct av_decision avd;
+    u32 sid;
+    int rc;
+
+    if (!only_root())
+        return false;
+
+    sid = current_sid();
+    rc = avc_has_perm_noaudit(&selinux_state, sid, SECINITSID_SECURITY,
+                              SECCLASS_SECURITY, SECURITY__LOAD_POLICY,
+                              AVC_STRICT, &avd);
+    avc_audit(&selinux_state, sid, SECINITSID_SECURITY, SECCLASS_SECURITY,
+              SECURITY__LOAD_POLICY, &avd, rc, NULL, 0);
+    return rc == 0;
 }
 
 bool manager_or_root(void)
