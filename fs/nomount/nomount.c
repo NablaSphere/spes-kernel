@@ -465,8 +465,12 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     goto out;
 
 negative_dentry:
+    if (dir->i_op != &nm_dir_iops && (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))) {
+        res = ERR_PTR(sb_rdonly(dir->i_sb) ? -EROFS : -EPERM);
+        goto out;
+    }
     nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     res = NULL;
 out:
     nm_dir_put(rule_info->this_dir);
@@ -1130,7 +1134,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
 
 negative_dentry:
     nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     return NULL;
 }
 
