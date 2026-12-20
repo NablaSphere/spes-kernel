@@ -187,7 +187,6 @@ static inline void nm_destroy_virtual_inode(struct inode *inode)
     if (!info) return;
 
     WRITE_ONCE(inode->i_private, NULL);
-    if (info->r_file) fput(info->r_file);
     if (inode->i_op == &nm_file_iops) nm_leaf_put(info->leaf);
     else nm_dir_put(info->dir_node);
     if (info->r_path.dentry) path_put(&info->r_path);
@@ -764,30 +763,18 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    bool readonly = (file->f_flags & ~(O_LARGEFILE | O_CLOEXEC)) == O_RDONLY;
-    if (readonly && (real_file = smp_load_acquire(&info->r_file)) && real_file->f_cred == file->f_cred) {
-        if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
-        file->private_data = real_file;
-        return 0;
-    }
-
     real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
     if (IS_ERR(real_file)) return PTR_ERR(real_file);
 
     if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
     file->private_data = real_file;
-    if (readonly && !READ_ONCE(info->r_file) && S_ISREG(inode->i_mode)) {
-        unsigned long magic = info->r_path.dentry->d_sb->s_magic;
-        if (magic == EXT4_SUPER_MAGIC || magic == F2FS_SUPER_MAGIC) cmpxchg(&info->r_file, NULL, real_file);
-    }
     return 0;
 }
 
 static int nm_release(struct inode *inode, struct file *file)
 {
-    struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct file *real_file = file->private_data;
-    if (real_file && info && real_file != READ_ONCE(info->r_file)) fput(real_file);
+    if (real_file) fput(real_file);
     file->private_data = NULL;
     return 0;
 }
@@ -929,7 +916,7 @@ static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long
 static long nm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct file *real_file = file->private_data;
-    if (!real_file || !real_file->f_op->compat_ioctl) return -ENOTTY;
+    if (!real_file || !real_file->f_op->compat_ioctl) return -ENOIOCTLCMD;
     return real_file->f_op->compat_ioctl(real_file, cmd, arg);
 }
 #endif
