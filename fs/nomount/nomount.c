@@ -1299,7 +1299,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
+    bool has_rule = false, whiteout = false, match_rule = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -1320,7 +1320,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                            bound->dir_node ? smp_load_acquire(&bound->dir_node->owner) : NULL;
     if (!leaf || leaf->parent_dir != parent_dir || !nm_child_matches(leaf, name->name, name->len) || !rcu_access_pointer(leaf->rules))
         leaf = nm_find_leaf_in_dir(parent_dir, name->name, name->len);
-    if (leaf && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(leaf, fsuid))) {
+    if (leaf && !nm_is_uid_blocked((fsuid = current_fsuid().val)) && (rule = nm_select_rule(leaf, fsuid))) {
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
             whiteout = true;
@@ -1359,7 +1359,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
 
-    if (has_rule || (!uid_blocked && nm_is_our_dops(dop)) || (inode && nm_inode_is_virtual(inode)))
+    if (has_rule || (inode && nm_inode_is_virtual(inode)))
         return nm_drop_dentry(dentry, flags, weak);
     return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
 }
@@ -2129,6 +2129,15 @@ static void nm_prepare_native_file(struct nm_leaf *leaf, struct nm_dir_node *dir
     path_put(&path);
 }
 
+static inline void nm_drop_child_dentry(struct dentry *parent, const char *name, size_t len)
+{
+    struct dentry *dentry = nm_hash_and_lookup(parent, &(struct qstr)QSTR_INIT(name, len));
+    if (dentry) {
+        d_drop(dentry);
+        dput(dentry);
+    }
+}
+
 static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid)
 {
     struct nm_leaf *child = target, *parent;
@@ -2149,10 +2158,8 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
             if ((rule && !(rule->flags & NM_FLAG_IS_DIR)) || !parent->this_dir) { err = -ENOTDIR; break; }
             if (parent->anchor.dentry && (err = nm_hijack_dir_ops(parent->this_dir, d_backing_inode(parent->anchor.dentry)))) break;
             err = nm_inject_child_locked(parent->this_dir, child, name, name_len);
-            if (!err && parent->anchor.dentry) {
-                struct dentry *dentry = nm_hash_and_lookup(parent->anchor.dentry, &(struct qstr)QSTR_INIT(name, name_len));
-                if (dentry) { d_drop(dentry); dput(dentry); }
-            }
+            if (!err && parent->anchor.dentry)
+                nm_drop_child_dentry(parent->anchor.dentry, name, name_len);
             break;
         }
 
@@ -2188,8 +2195,7 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
                     dir->pinned_path = path;
                     path_get(&dir->pinned_path);
                 }
-                struct dentry *child = nm_hash_and_lookup(path.dentry, &(struct qstr)QSTR_INIT(name, name_len));
-                if (child) { d_drop(child); dput(child); }
+                nm_drop_child_dentry(path.dentry, name, name_len);
             }
             nm_dir_put(dir);
             path_put(&path);
@@ -2252,6 +2258,30 @@ static int nm_prune_empty_virtual_dirs_locked(struct nm_dir_node *dir)
 }
 
 /*** Rule Operations ***/
+
+static void nm_invalidate_cached_child(const char *path, u16 len)
+{
+    char *buf;
+    const char *slash = NULL;
+    size_t parent_len;
+    struct path parent;
+
+    for (u16 i = 0; i < len; i++)
+        if (path[i] == '/') slash = path + i;
+    if (!slash) return;
+    parent_len = (slash == path) ? 1 : (size_t)(slash - path);
+
+    buf = kmemdup_nul(path, parent_len, GFP_KERNEL);
+    if (!buf) return;
+    if (kern_path(buf, LOOKUP_FOLLOW, &parent)) {
+        kfree(buf);
+        return;
+    }
+    kfree(buf);
+
+    nm_drop_child_dentry(parent.dentry, slash + 1, len - (size_t)(slash - path) - 1);
+    path_put(&parent);
+}
 
 static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len, u16 r_len, u32 flags,
                               unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
@@ -2354,6 +2384,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         if (new_dir)
             smp_store_release(&new_dir->owner, leaf);
         nm_publish_rules_locked(leaf, array, old);
+        nm_invalidate_cached_child(leaf->paths, leaf->v_len);
     }
 
     return 0;
