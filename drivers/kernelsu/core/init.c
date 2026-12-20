@@ -280,7 +280,7 @@ int __init kernelsu_init(void)
         ksu_observer_init();
         ksu_file_wrapper_init();
 
-        ksu_boot_completed = true;
+        WRITE_ONCE(ksu_boot_completed, true);
         track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS);
 
         ksu_feature_apply_forced();
