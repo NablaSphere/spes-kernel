@@ -6,6 +6,7 @@
 #include <linux/xattr.h>
 #include <linux/mount.h>
 #include <linux/module.h>
+#include <linux/random.h>
 #include "nomount.h"
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #include <linux/susfs_def.h>
@@ -116,9 +117,11 @@ static struct nm_rule *nm_select_rule(struct nm_leaf *leaf, unsigned int uid)
     return fallback;
 }
 
+static u64 nm_name_salt __ro_after_init;
+
 static inline u32 nm_name_hash(const char *name, size_t len)
 {
-    return full_name_hash((const void *)(unsigned long)NM_MAGIC_SIG, name, len);
+    return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
 }
 
 static struct nm_leaf *nm_find_leaf_in_dir(struct nm_dir_node *dir_node, const char *name, size_t len)
@@ -2767,7 +2770,10 @@ static struct key_type nm_key_type = {
 
 static int __init nomount_init(void)
 {
-    int ret = register_key_type(&nm_key_type);
+    int ret;
+
+    get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
+    ret = register_key_type(&nm_key_type);
     if (ret)
         nm_err("Failed to register key type (err: %d)\n", ret);
     else
