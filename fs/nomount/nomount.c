@@ -1039,16 +1039,27 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
 
 static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *done)
 {
-    struct nm_inode_info *info = inode->i_private;
+    struct nm_inode_info *info;
     struct inode *real_inode;
-    struct dentry *target_dentry;
-    if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
+    const char *link;
+
+    if (!dentry)
+        return ERR_PTR(-ECHILD);
+
+    info = READ_ONCE(inode->i_private);
+    if (unlikely(!info || !info->r_path.dentry))
+        return ERR_PTR(-EINVAL);
 
     real_inode = d_backing_inode(info->r_path.dentry);
-    target_dentry = dentry ? info->r_path.dentry : NULL;
-    if (real_inode && real_inode->i_op->get_link) {
-        return real_inode->i_op->get_link(target_dentry, real_inode, done);
-    }
+    if (unlikely(!real_inode))
+        return ERR_PTR(-EINVAL);
+
+    link = smp_load_acquire(&real_inode->i_link);
+    if (link)
+        return link;
+
+    if (real_inode->i_op && real_inode->i_op->get_link)
+        return real_inode->i_op->get_link(info->r_path.dentry, real_inode, done);
 
     return ERR_PTR(-EINVAL);
 }
@@ -1936,7 +1947,7 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
     out->deny_start = deny_start;
     out->deny_end = deny_end;
     if (backed) {
-        int err = kern_path(r_path, LOOKUP_FOLLOW, &out->r_path);
+        int err = kern_path(r_path, 0, &out->r_path);
         if (err) return err;
         err = nm_unwrap_virtual_backing(&out->r_path);
         if (err) {
