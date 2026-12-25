@@ -660,6 +660,14 @@ int msm_atomic_commit(struct drm_device *dev,
 	}
 
 	SDE_ATRACE_BEGIN("atomic_commit");
+	/* Protection for prepare_fence callback */
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex,
+		state->acquire_ctx);
+	if (ret) {
+		SDE_ATRACE_END("atomic_commit");
+		return ret;
+	}
+
 	ret = drm_atomic_helper_prepare_planes(dev, state);
 	if (ret) {
 		SDE_ATRACE_END("atomic_commit");
@@ -694,16 +702,6 @@ int msm_atomic_commit(struct drm_device *dev,
 			drm_atomic_set_fence_for_plane(new_plane_state, fence);
 		}
 		c->plane_mask |= (1 << drm_plane_index(plane));
-	}
-
-	/* Protection for prepare_fence callback */
-retry:
-	ret = drm_modeset_lock(&state->dev->mode_config.connection_mutex,
-		state->acquire_ctx);
-
-	if (ret == -EDEADLK) {
-		drm_modeset_backoff(state->acquire_ctx);
-		goto retry;
 	}
 
 	/*
