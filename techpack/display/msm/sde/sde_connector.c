@@ -101,7 +101,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	}
 
 	if (!c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_lvl;
+		WRITE_ONCE(c_conn->unset_bl_level, bl_lvl);
 		return 0;
 	}
 
@@ -115,7 +115,7 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		}
 		rc = c_conn->ops.set_backlight(&c_conn->base,
 				c_conn->display, bl_lvl);
-		c_conn->unset_bl_level = 0;
+		WRITE_ONCE(c_conn->unset_bl_level, 0);
 	}
 
 	return rc;
@@ -576,32 +576,40 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 		rc = set_power(connector, mode, display);
 		mutex_lock(&c_conn->lock);
 	}
-	c_conn->last_panel_power_mode = mode;
+	if (!rc) {
+		c_conn->last_panel_power_mode = mode;
 
-	mutex_unlock(&c_conn->lock);
-	if (mode != SDE_MODE_DPMS_ON) {
-		sde_connector_schedule_status_work(connector, false);
-	} else {
-		sde_connector_schedule_status_work(connector, true);
-		if (c_conn->allow_bl_update)
-			_sde_connector_set_esd_irq(c_conn, true);
+		mutex_unlock(&c_conn->lock);
+		if (mode != SDE_MODE_DPMS_ON) {
+			sde_connector_schedule_status_work(connector, false);
+		} else {
+			sde_connector_schedule_status_work(connector, true);
+			if (c_conn->allow_bl_update)
+				_sde_connector_set_esd_irq(c_conn, true);
+		}
+		mutex_lock(&c_conn->lock);
 	}
-	mutex_lock(&c_conn->lock);
 
 	return rc;
 }
 
-static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
+static int _sde_connector_update_bl_scale(struct sde_connector *c_conn,
+		bool bl_scale_dirty)
 {
 	struct dsi_display *dsi_display;
 	struct dsi_backlight_config *bl_config;
-	u32 bl_level;
+	struct backlight_device *bd;
+	u32 bl_scale, bl_scale_sv, bl_level, unset_bl_level;
 	int rc = 0;
 
-	if (!c_conn) {
-		SDE_ERROR("Invalid params sde_connector null\n");
+	if (!c_conn || !c_conn->base.state) {
+		SDE_ERROR("Invalid params sde_connector or state null\n");
 		return -EINVAL;
 	}
+
+	if (c_conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+			!c_conn->ops.set_backlight)
+		return 0;
 
 	dsi_display = c_conn->display;
 	if (!dsi_display || !dsi_display->panel) {
@@ -611,22 +619,36 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 		return -EINVAL;
 	}
 
+	bl_scale = sde_connector_get_property(c_conn->base.state,
+			CONNECTOR_PROP_BL_SCALE);
+	bl_scale_sv = sde_connector_get_property(c_conn->base.state,
+			CONNECTOR_PROP_SV_BL_SCALE);
+
 	bl_config = &dsi_display->panel->bl_config;
+	bd = c_conn->bl_device;
+
+	if (bd)
+		mutex_lock(&bd->update_lock);
+
+	unset_bl_level = READ_ONCE(c_conn->unset_bl_level);
+	if (!bl_scale_dirty && !unset_bl_level)
+		goto unlock_bd;
 
 	dsi_panel_acquire_panel_lock(dsi_display->panel);
+	WRITE_ONCE(bl_config->bl_scale, bl_scale > MAX_BL_SCALE_LEVEL ?
+			MAX_BL_SCALE_LEVEL : bl_scale);
+	WRITE_ONCE(bl_config->bl_scale_sv, bl_scale_sv > MAX_SV_BL_SCALE_LEVEL ?
+			MAX_SV_BL_SCALE_LEVEL : bl_scale_sv);
+
 	if (!c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_config->bl_level;
+		if (!bd && !unset_bl_level)
+			WRITE_ONCE(c_conn->unset_bl_level, bl_config->bl_level);
 		dsi_panel_release_panel_lock(dsi_display->panel);
-		return 0;
+		goto unlock_bd;
 	}
 
-	if (c_conn->unset_bl_level)
-		bl_config->bl_level = c_conn->unset_bl_level;
-
-	bl_config->bl_scale = c_conn->bl_scale > MAX_BL_SCALE_LEVEL ?
-			MAX_BL_SCALE_LEVEL : c_conn->bl_scale;
-	bl_config->bl_scale_sv = c_conn->bl_scale_sv > MAX_SV_BL_SCALE_LEVEL ?
-			MAX_SV_BL_SCALE_LEVEL : c_conn->bl_scale_sv;
+	if (unset_bl_level)
+		bl_config->bl_level = unset_bl_level;
 
 	bl_level = bl_config->bl_level;
 	SDE_DEBUG("bl_scale = %u, bl_scale_sv = %u, bl_level = %u\n",
@@ -636,7 +658,11 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 
 	rc = c_conn->ops.set_backlight(&c_conn->base,
 			dsi_display, bl_level);
-	c_conn->unset_bl_level = 0;
+	WRITE_ONCE(c_conn->unset_bl_level, 0);
+
+unlock_bd:
+	if (bd)
+		mutex_unlock(&bd->update_lock);
 
 	return rc;
 }
@@ -725,9 +751,11 @@ static int _sde_connector_update_dirty_properties(
 {
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
-	int idx;
+	bool lp_dirty = false;
+	bool bl_scale_dirty = false;
+	int idx, lp_mode;
 
-	if (!connector) {
+	if (!connector || !connector->state) {
 		SDE_ERROR("invalid argument\n");
 		return -EINVAL;
 	}
@@ -740,15 +768,11 @@ static int _sde_connector_update_dirty_properties(
 					&c_state->property_state)) >= 0) {
 		switch (idx) {
 		case CONNECTOR_PROP_LP:
-			mutex_lock(&c_conn->lock);
-			c_conn->lp_mode = sde_connector_get_property(
-					connector->state, CONNECTOR_PROP_LP);
-			_sde_connector_update_power_locked(c_conn);
-			mutex_unlock(&c_conn->lock);
+			lp_dirty = true;
 			break;
 		case CONNECTOR_PROP_BL_SCALE:
 		case CONNECTOR_PROP_SV_BL_SCALE:
-			_sde_connector_update_bl_scale(c_conn);
+			bl_scale_dirty = true;
 			break;
 		case CONNECTOR_PROP_HDR_METADATA:
 			_sde_connector_update_hdr_metadata(c_conn, c_state);
@@ -760,6 +784,19 @@ static int _sde_connector_update_dirty_properties(
 	}
 	mutex_unlock(&c_conn->property_info.property_lock);
 
+	mutex_lock(&c_conn->lock);
+	lp_mode = sde_connector_get_property(connector->state,
+			CONNECTOR_PROP_LP);
+	if (lp_dirty || lp_mode != c_conn->lp_mode ||
+	    (connector->state->crtc && connector->state->crtc->state &&
+	     connector->state->crtc->state->active &&
+	     c_conn->dpms_mode == DRM_MODE_DPMS_ON &&
+	     lp_mode != c_conn->last_panel_power_mode)) {
+		c_conn->lp_mode = lp_mode;
+		_sde_connector_update_power_locked(c_conn);
+	}
+	mutex_unlock(&c_conn->lock);
+
 	/* if colorspace needs to be updated do it first */
 	if (c_conn->colorspace_updated) {
 		c_conn->colorspace_updated = false;
@@ -770,10 +807,33 @@ static int _sde_connector_update_dirty_properties(
 	 * Special handling for postproc properties and
 	 * for updating backlight if any unset backlight level is present
 	 */
-	if (c_conn->bl_scale_dirty || c_conn->unset_bl_level) {
-		_sde_connector_update_bl_scale(c_conn);
-		c_conn->bl_scale_dirty = false;
+	if (!bl_scale_dirty && c_conn->connector_type == DRM_MODE_CONNECTOR_DSI &&
+			c_conn->ops.set_backlight && c_conn->display) {
+		struct dsi_display *dsi_display = c_conn->display;
+
+		if (dsi_display->panel) {
+			u32 bl_scale = sde_connector_get_property(
+					connector->state,
+					CONNECTOR_PROP_BL_SCALE);
+			u32 bl_scale_sv = sde_connector_get_property(
+					connector->state,
+					CONNECTOR_PROP_SV_BL_SCALE);
+
+			if (bl_scale > MAX_BL_SCALE_LEVEL)
+				bl_scale = MAX_BL_SCALE_LEVEL;
+			if (bl_scale_sv > MAX_SV_BL_SCALE_LEVEL)
+				bl_scale_sv = MAX_SV_BL_SCALE_LEVEL;
+
+			if (bl_scale != READ_ONCE(
+					dsi_display->panel->bl_config.bl_scale) ||
+			    bl_scale_sv != READ_ONCE(
+					dsi_display->panel->bl_config.bl_scale_sv))
+				bl_scale_dirty = true;
+		}
 	}
+
+	if (bl_scale_dirty || READ_ONCE(c_conn->unset_bl_level))
+		_sde_connector_update_bl_scale(c_conn, bl_scale_dirty);
 
 	return 0;
 }
@@ -906,6 +966,12 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 	}
 	/* Disable ESD thread */
 	sde_connector_schedule_status_work(connector, false);
+
+	if (!poms_pending) {
+		mutex_lock(&c_conn->lock);
+		c_conn->last_panel_power_mode = SDE_MODE_DPMS_OFF;
+		mutex_unlock(&c_conn->lock);
+	}
 
 	if (c_conn->bl_device) {
 		struct backlight_device *bd = c_conn->bl_device;
@@ -1502,19 +1568,6 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 				(void *)(uintptr_t)val);
 		if (rc)
 			SDE_ERROR_CONN(c_conn, "invalid roi_v1, rc: %d\n", rc);
-		break;
-	/* CONNECTOR_PROP_BL_SCALE and CONNECTOR_PROP_SV_BL_SCALE are
-	 * color-processing properties. These two properties require
-	 * special handling since they don't quite fit the current standard
-	 * atomic set property framework.
-	 */
-	case CONNECTOR_PROP_BL_SCALE:
-		c_conn->bl_scale = val;
-		c_conn->bl_scale_dirty = true;
-		break;
-	case CONNECTOR_PROP_SV_BL_SCALE:
-		c_conn->bl_scale_sv = val;
-		c_conn->bl_scale_dirty = true;
 		break;
 	case CONNECTOR_PROP_HDR_METADATA:
 		rc = _sde_connector_set_ext_hdr_info(c_conn,
@@ -2675,10 +2728,6 @@ static int _sde_connector_install_properties(struct drm_device *dev,
 		0x0, 0, MAX_SV_BL_SCALE_LEVEL, MAX_SV_BL_SCALE_LEVEL,
 		CONNECTOR_PROP_SV_BL_SCALE);
 
-	c_conn->bl_scale_dirty = false;
-	c_conn->bl_scale = MAX_BL_SCALE_LEVEL;
-	c_conn->bl_scale_sv = MAX_SV_BL_SCALE_LEVEL;
-
 	if (connector_type == DRM_MODE_CONNECTOR_DisplayPort)
 		msm_property_install_range(&c_conn->property_info,
 			"supported_colorspaces",
@@ -2714,6 +2763,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	struct sde_kms *sde_kms;
 	struct sde_connector *c_conn = NULL;
 	struct msm_display_info display_info;
+	bool vid_event_registered = false;
 	int rc;
 
 	if (!dev || !dev->dev_private || !encoder) {
@@ -2816,14 +2866,15 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		rc = c_conn->ops.post_init(&c_conn->base, display);
 		if (rc) {
 			SDE_ERROR("post-init failed, %d\n", rc);
-			goto error_cleanup_fence;
+			goto error_destroy_property;
 		}
 	}
 
 	rc = sde_connector_get_info(&c_conn->base, &display_info);
 	if (!rc && (connector_type == DRM_MODE_CONNECTOR_DSI) &&
 			(display_info.capabilities & MSM_DISPLAY_CAP_VID_MODE))
-		sde_connector_register_event(&c_conn->base,
+		vid_event_registered = !sde_connector_register_event(
+			&c_conn->base,
 			SDE_CONN_EVENT_VID_FIFO_OVERFLOW,
 			sde_connector_handle_disp_recovery,
 			c_conn);
@@ -2836,7 +2887,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	rc = _sde_connector_install_properties(dev, sde_kms, c_conn,
 		connector_type, display, &display_info);
 	if (rc)
-		goto error_cleanup_fence;
+		goto error_destroy_property;
 
 	rc = msm_property_install_get_status(&c_conn->property_info);
 	if (rc) {
@@ -2856,6 +2907,15 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	return &c_conn->base;
 
 error_destroy_property:
+	if (vid_event_registered)
+		sde_connector_unregister_event(&c_conn->base,
+				SDE_CONN_EVENT_VID_FIFO_OVERFLOW);
+	if (connector_type == DRM_MODE_CONNECTOR_DSI && display) {
+		struct dsi_display *dsi_display = display;
+
+		if (dsi_display->drm_conn == &c_conn->base)
+			dsi_display->drm_conn = NULL;
+	}
 	if (c_conn->blob_caps)
 		drm_property_blob_put(c_conn->blob_caps);
 	if (c_conn->blob_hdr)
@@ -2870,6 +2930,8 @@ error_destroy_property:
 	msm_property_destroy(&c_conn->property_info);
 error_cleanup_fence:
 	sde_connector_esd_irq_cleanup(c_conn);
+	if (c_conn->bl_device)
+		backlight_device_unregister(c_conn->bl_device);
 	mutex_destroy(&c_conn->lock);
 	sde_fence_deinit(c_conn->retire_fence);
 error_cleanup_conn:
