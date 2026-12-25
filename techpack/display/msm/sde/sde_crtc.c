@@ -162,8 +162,15 @@ static void sde_crtc_calc_fps(struct sde_crtc *sde_crtc)
 
 static void _sde_crtc_deinit_events(struct sde_crtc *sde_crtc)
 {
+	struct sde_crtc_irq_info *node, *next;
+
 	if (!sde_crtc)
 		return;
+
+	list_for_each_entry_safe(node, next, &sde_crtc->user_event_list, list) {
+		list_del_init(&node->list);
+		kfree(node);
+	}
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -478,6 +485,9 @@ static void sde_crtc_destroy(struct drm_crtc *crtc)
 		sysfs_put(sde_crtc->retire_frame_event_sf);
 	if (sde_crtc->sysfs_dev)
 		device_unregister(sde_crtc->sysfs_dev);
+
+	kthread_cancel_delayed_work_sync(&sde_crtc->idle_notify_work);
+	kthread_cancel_work_sync(&sde_crtc->early_wakeup_work);
 
 	if (sde_crtc->blob_info)
 		drm_property_blob_put(sde_crtc->blob_info);
@@ -2500,6 +2510,7 @@ void sde_crtc_complete_commit(struct drm_crtc *crtc,
 		struct drm_crtc_state *old_state)
 {
 	struct sde_crtc *sde_crtc;
+	unsigned long flags;
 
 	if (!crtc || !crtc->state) {
 		SDE_ERROR("invalid crtc\n");
@@ -2510,6 +2521,15 @@ void sde_crtc_complete_commit(struct drm_crtc *crtc,
 	SDE_EVT32_VERBOSE(DRMID(crtc));
 
 	sde_core_perf_crtc_update(crtc, 0, false);
+
+	if (!crtc->state->active) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		if (crtc->state->event) {
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+			crtc->state->event = NULL;
+		}
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	}
 }
 
 /**
@@ -3653,8 +3673,15 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 	 * it means we are trying to start a CRTC whose state is disabled:
 	 * nothing else needs to be done.
 	 */
-	if (unlikely(!sde_crtc->num_mixers))
+	if (unlikely(!sde_crtc->num_mixers)) {
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (crtc->state->event) {
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+			crtc->state->event = NULL;
+		}
+		spin_unlock_irqrestore(&dev->event_lock, flags);
 		return;
+	}
 
 	SDE_ATRACE_BEGIN("crtc_commit");
 
@@ -3721,13 +3748,16 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 	}
 
 	/* store the event after frame trigger */
-	if (sde_crtc->event) {
-		WARN_ON(sde_crtc->event);
-	} else {
-		spin_lock_irqsave(&dev->event_lock, flags);
+	spin_lock_irqsave(&dev->event_lock, flags);
+	if (crtc->state->event) {
+		if (sde_crtc->event) {
+			WARN_ON(1);
+			drm_crtc_send_vblank_event(crtc, sde_crtc->event);
+		}
 		sde_crtc->event = crtc->state->event;
-		spin_unlock_irqrestore(&dev->event_lock, flags);
+		crtc->state->event = NULL;
 	}
+	spin_unlock_irqrestore(&dev->event_lock, flags);
 
 	SDE_ATRACE_END("crtc_commit");
 }
@@ -3755,12 +3785,17 @@ static int _sde_crtc_vblank_enable_no_lock(
 	if (enable) {
 		int ret;
 
+		if (sde_crtc->drm_requested_vblank)
+			return 0;
+
 		/* drop lock since power crtc cb may try to re-acquire lock */
 		mutex_unlock(&sde_crtc->crtc_lock);
-		ret = pm_runtime_get_sync(crtc->dev->dev);
+		ret = pm_runtime_resume_and_get(crtc->dev->dev);
 		mutex_lock(&sde_crtc->crtc_lock);
 		if (ret < 0)
 			return ret;
+
+		sde_crtc->drm_requested_vblank = true;
 
 		drm_for_each_encoder_mask(enc, crtc->dev,
 				sde_crtc->cached_encoder_mask) {
@@ -3771,6 +3806,9 @@ static int _sde_crtc_vblank_enable_no_lock(
 					sde_crtc_vblank_cb, (void *)crtc);
 		}
 	} else {
+		if (!sde_crtc->drm_requested_vblank)
+			return 0;
+
 		drm_for_each_encoder_mask(enc, crtc->dev,
 				sde_crtc->cached_encoder_mask) {
 			SDE_EVT32(DRMID(&sde_crtc->base), DRMID(enc), enable,
@@ -3778,6 +3816,8 @@ static int _sde_crtc_vblank_enable_no_lock(
 
 			sde_encoder_register_vblank_callback(enc, NULL, NULL);
 		}
+
+		sde_crtc->drm_requested_vblank = false;
 
 		/* drop lock since power crtc cb may try to re-acquire lock */
 		mutex_unlock(&sde_crtc->crtc_lock);
@@ -3879,7 +3919,6 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 	struct drm_plane *plane;
 	struct drm_encoder *encoder;
 	u32 power_on;
-	unsigned long flags;
 	struct sde_crtc_irq_info *node = NULL;
 	int ret = 0;
 	struct drm_event event;
@@ -3894,6 +3933,10 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 	priv = crtc->dev->dev_private;
 
 	mutex_lock(&sde_crtc->crtc_lock);
+	if (!sde_crtc->enabled) {
+		mutex_unlock(&sde_crtc->crtc_lock);
+		return;
+	}
 
 	SDE_EVT32(DRMID(crtc), event_type);
 
@@ -3914,7 +3957,6 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 		/* restore UIDLE */
 		sde_core_perf_crtc_update_uidle(crtc, true);
 
-		spin_lock_irqsave(&sde_crtc->spin_lock, flags);
 		list_for_each_entry(node, &sde_crtc->user_event_list, list) {
 			ret = 0;
 			if (node->func)
@@ -3923,7 +3965,6 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 				SDE_ERROR("%s failed to enable event %x\n",
 						sde_crtc->name, node->event);
 		}
-		spin_unlock_irqrestore(&sde_crtc->spin_lock, flags);
 
 		sde_cp_crtc_post_ipc(crtc);
 		break;
@@ -3948,7 +3989,6 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 			sde_encoder_control_te(encoder, false);
 		}
 
-		spin_lock_irqsave(&sde_crtc->spin_lock, flags);
 		node = NULL;
 		list_for_each_entry(node, &sde_crtc->user_event_list, list) {
 			ret = 0;
@@ -3958,7 +3998,6 @@ static void sde_crtc_handle_power_event(u32 event_type, void *arg)
 				SDE_ERROR("%s failed to disable event %x\n",
 						sde_crtc->name, node->event);
 		}
-		spin_unlock_irqrestore(&sde_crtc->spin_lock, flags);
 
 		sde_cp_crtc_pre_ipc(crtc);
 		break;
@@ -4002,8 +4041,9 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	struct msm_drm_private *priv;
 	unsigned long flags;
 	struct sde_crtc_irq_info *node = NULL;
+	struct sde_power_event *power_event;
 	struct drm_event event;
-	u32 power_on;
+	u32 power_on, encoder_mask;
 	bool in_cont_splash = false;
 	int ret, i;
 
@@ -4030,6 +4070,7 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	SDE_DEBUG("crtc%d\n", crtc->base.id);
 
 	drm_crtc_vblank_off(crtc);
+	kthread_cancel_delayed_work_sync(&sde_crtc->idle_notify_work);
 
 	mutex_lock(&sde_crtc->crtc_lock);
 	SDE_EVT32_VERBOSE(DRMID(crtc));
@@ -4054,7 +4095,9 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 
 	SDE_EVT32(DRMID(crtc), sde_crtc->enabled, crtc->state->active,
 		  crtc->state->enable, sde_crtc->cached_encoder_mask);
-	sde_crtc->enabled = false;
+	WRITE_ONCE(sde_crtc->enabled, false);
+	encoder_mask = sde_crtc->cached_encoder_mask |
+			crtc->state->encoder_mask;
 	sde_crtc->cached_encoder_mask = 0;
 
 	/* Try to disable uidle */
@@ -4069,7 +4112,6 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 		atomic_set(&sde_crtc->frame_pending, 0);
 	}
 
-	spin_lock_irqsave(&sde_crtc->spin_lock, flags);
 	list_for_each_entry(node, &sde_crtc->user_event_list, list) {
 		ret = 0;
 		if (node->func)
@@ -4078,22 +4120,15 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 			SDE_ERROR("%s failed to disable event %x\n",
 					sde_crtc->name, node->event);
 	}
-	spin_unlock_irqrestore(&sde_crtc->spin_lock, flags);
 
-	drm_for_each_encoder_mask(encoder, crtc->dev,
-			crtc->state->encoder_mask) {
+	drm_for_each_encoder_mask(encoder, crtc->dev, encoder_mask) {
 		if (sde_encoder_in_cont_splash(encoder)) {
 			in_cont_splash = true;
 			break;
 		}
 	}
 
-	/* avoid clk/bw downvote if cont-splash is enabled */
-	if (!in_cont_splash)
-		sde_core_perf_crtc_update(crtc, 0, true);
-
-	drm_for_each_encoder_mask(encoder, crtc->dev,
-			crtc->state->encoder_mask) {
+	drm_for_each_encoder_mask(encoder, crtc->dev, encoder_mask) {
 		sde_encoder_register_frame_event_callback(encoder, NULL, NULL);
 		cstate->rsc_client = NULL;
 		cstate->rsc_update = false;
@@ -4106,9 +4141,8 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 			sde_encoder_control_idle_pc(encoder, true);
 	}
 
-	if (sde_crtc->power_event)
-		sde_power_handle_unregister_event(&priv->phandle,
-				sde_crtc->power_event);
+	power_event = sde_crtc->power_event;
+	sde_crtc->power_event = NULL;
 
 	/**
 	 * All callbacks are unregistered and frame done waits are complete
@@ -4133,6 +4167,24 @@ static void sde_crtc_disable(struct drm_crtc *crtc)
 	sde_cp_crtc_disable(crtc);
 
 	mutex_unlock(&sde_crtc->crtc_lock);
+
+	/* avoid clk/bw downvote if cont-splash is enabled */
+	if (!in_cont_splash)
+		sde_core_perf_crtc_update(crtc, 0, true);
+
+	if (power_event)
+		sde_power_handle_unregister_event(&priv->phandle, power_event);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (sde_crtc->event) {
+		drm_crtc_send_vblank_event(crtc, sde_crtc->event);
+		sde_crtc->event = NULL;
+	}
+	if (crtc->state->event && !crtc->state->active) {
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
 static void sde_crtc_enable(struct drm_crtc *crtc,
@@ -4141,8 +4193,8 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
 	struct sde_crtc *sde_crtc;
 	struct drm_encoder *encoder;
 	struct msm_drm_private *priv;
-	unsigned long flags;
 	struct sde_crtc_irq_info *node = NULL;
+	struct sde_power_event *power_event;
 	struct drm_event event;
 	u32 power_on;
 	int ret, i;
@@ -4205,7 +4257,7 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
 				sde_crtc_frame_event_cb, crtc);
 	}
 
-	sde_crtc->enabled = true;
+	WRITE_ONCE(sde_crtc->enabled, true);
 	sde_cp_crtc_enable(crtc);
 	/* update color processing on resume */
 	event.type = DRM_EVENT_CRTC_POWER;
@@ -4215,9 +4267,6 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
 	msm_mode_object_event_notify(&crtc->base, crtc->dev, &event,
 			(u8 *)&power_on);
 
-	mutex_unlock(&sde_crtc->crtc_lock);
-
-	spin_lock_irqsave(&sde_crtc->spin_lock, flags);
 	list_for_each_entry(node, &sde_crtc->user_event_list, list) {
 		ret = 0;
 		if (node->func)
@@ -4226,13 +4275,23 @@ static void sde_crtc_enable(struct drm_crtc *crtc,
 			SDE_ERROR("%s failed to enable event %x\n",
 				sde_crtc->name, node->event);
 	}
-	spin_unlock_irqrestore(&sde_crtc->spin_lock, flags);
 
-	sde_crtc->power_event = sde_power_handle_register_event(
+	mutex_unlock(&sde_crtc->crtc_lock);
+
+	power_event = sde_power_handle_register_event(
 		&priv->phandle,
 		SDE_POWER_EVENT_POST_ENABLE | SDE_POWER_EVENT_POST_DISABLE |
 		SDE_POWER_EVENT_PRE_DISABLE,
 		sde_crtc_handle_power_event, crtc, sde_crtc->name);
+	if (IS_ERR(power_event)) {
+		SDE_ERROR("%s failed to register power event: %ld\n",
+				sde_crtc->name, PTR_ERR(power_event));
+		power_event = NULL;
+	}
+
+	mutex_lock(&sde_crtc->crtc_lock);
+	sde_crtc->power_event = power_event;
+	mutex_unlock(&sde_crtc->crtc_lock);
 
 	/* Enable ESD thread */
 	for (i = 0; i < cstate->num_connectors; i++)
@@ -5031,7 +5090,7 @@ int sde_crtc_vblank(struct drm_crtc *crtc, bool en)
 	mutex_unlock(&sde_crtc->crtc_lock);
 	mutex_unlock(&sde_crtc->vblank_modeset_ctrl_lock);
 
-	return 0;
+	return ret;
 }
 
 static void sde_kms_add_ubwc_info(struct sde_kms_info *info,
@@ -6293,15 +6352,19 @@ static void __sde_crtc_idle_notify_work(struct kthread_work *work)
 
 	if (!sde_crtc) {
 		SDE_ERROR("invalid sde crtc\n");
-	} else {
-		crtc = &sde_crtc->base;
-		event.type = DRM_EVENT_IDLE_NOTIFY;
-		event.length = sizeof(u32);
-		msm_mode_object_event_notify(&crtc->base, crtc->dev,
-				&event, (u8 *)&ret);
-
-		SDE_DEBUG("crtc[%d]: idle timeout notified\n", crtc->base.id);
+		return;
 	}
+
+	if (!READ_ONCE(sde_crtc->enabled))
+		return;
+
+	crtc = &sde_crtc->base;
+	event.type = DRM_EVENT_IDLE_NOTIFY;
+	event.length = sizeof(u32);
+	msm_mode_object_event_notify(&crtc->base, crtc->dev,
+			&event, (u8 *)&ret);
+
+	SDE_DEBUG("crtc[%d]: idle timeout notified\n", crtc->base.id);
 }
 
 /*
@@ -6485,28 +6548,13 @@ end:
 static int _sde_crtc_event_enable(struct sde_kms *kms,
 		struct drm_crtc *crtc_drm, u32 event)
 {
-	struct sde_crtc *crtc = NULL;
-	struct sde_crtc_irq_info *node;
+	struct sde_crtc *crtc = to_sde_crtc(crtc_drm);
+	struct sde_crtc_irq_info *node = NULL, *iter;
 	unsigned long flags;
 	bool found = false;
-	int ret, i = 0;
-	bool add_event = false;
+	bool pm_acquired = false;
+	int ret = 0, i;
 
-	crtc = to_sde_crtc(crtc_drm);
-	spin_lock_irqsave(&crtc->spin_lock, flags);
-	list_for_each_entry(node, &crtc->user_event_list, list) {
-		if (node->event == event) {
-			found = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&crtc->spin_lock, flags);
-
-	/* event already enabled */
-	if (found)
-		return 0;
-
-	node = NULL;
 	for (i = 0; i < ARRAY_SIZE(custom_events); i++) {
 		if (custom_events[i].event == event &&
 			custom_events[i].func) {
@@ -6528,40 +6576,72 @@ static int _sde_crtc_event_enable(struct sde_kms *kms,
 		return -EINVAL;
 	}
 
-	ret = 0;
-	if (crtc_drm->enabled) {
+	mutex_lock(&crtc->crtc_lock);
+	spin_lock_irqsave(&crtc->spin_lock, flags);
+	list_for_each_entry(iter, &crtc->user_event_list, list) {
+		if (iter->event == event) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&crtc->spin_lock, flags);
+
+	/* event already enabled */
+	if (found) {
+		mutex_unlock(&crtc->crtc_lock);
+		kfree(node);
+		return 0;
+	}
+
+	if (crtc->enabled) {
+		mutex_unlock(&crtc->crtc_lock);
 		ret = pm_runtime_resume_and_get(crtc_drm->dev->dev);
 		if (ret < 0) {
 			SDE_EVT32(ret, SDE_EVTLOG_ERROR);
 			kfree(node);
 			return ret;
 		}
-
-		INIT_LIST_HEAD(&node->irq.list);
+		pm_acquired = true;
 
 		mutex_lock(&crtc->crtc_lock);
+		spin_lock_irqsave(&crtc->spin_lock, flags);
+		list_for_each_entry(iter, &crtc->user_event_list, list) {
+			if (iter->event == event) {
+				found = true;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&crtc->spin_lock, flags);
+
+		if (found) {
+			mutex_unlock(&crtc->crtc_lock);
+			pm_runtime_put_sync(crtc_drm->dev->dev);
+			kfree(node);
+			return 0;
+		}
+	}
+
+	spin_lock_irqsave(&crtc->spin_lock, flags);
+	list_add_tail(&node->list, &crtc->user_event_list);
+	spin_unlock_irqrestore(&crtc->spin_lock, flags);
+
+	if (crtc->enabled) {
+		INIT_LIST_HEAD(&node->irq.list);
 		ret = node->func(crtc_drm, true, &node->irq);
-		if (!ret) {
+		if (ret) {
 			spin_lock_irqsave(&crtc->spin_lock, flags);
-			list_add_tail(&node->list, &crtc->user_event_list);
-			add_event = true;
+			list_del_init(&node->list);
 			spin_unlock_irqrestore(&crtc->spin_lock, flags);
 		}
-		mutex_unlock(&crtc->crtc_lock);
+	}
 
+	mutex_unlock(&crtc->crtc_lock);
+
+	if (pm_acquired)
 		pm_runtime_put_sync(crtc_drm->dev->dev);
-	}
 
-	if (add_event)
-		return 0;
-
-	if (!ret) {
-		spin_lock_irqsave(&crtc->spin_lock, flags);
-		list_add_tail(&node->list, &crtc->user_event_list);
-		spin_unlock_irqrestore(&crtc->spin_lock, flags);
-	} else {
+	if (ret)
 		kfree(node);
-	}
 
 	return ret;
 }
@@ -6569,53 +6649,79 @@ static int _sde_crtc_event_enable(struct sde_kms *kms,
 static int _sde_crtc_event_disable(struct sde_kms *kms,
 		struct drm_crtc *crtc_drm, u32 event)
 {
-	struct sde_crtc *crtc = NULL;
-	struct sde_crtc_irq_info *node = NULL;
+	struct sde_crtc *crtc = to_sde_crtc(crtc_drm);
+	struct sde_crtc_irq_info *node = NULL, *iter;
 	unsigned long flags;
-	bool found = false;
-	int ret;
+	int ret = 0;
 
-	crtc = to_sde_crtc(crtc_drm);
+	mutex_lock(&crtc->crtc_lock);
 	spin_lock_irqsave(&crtc->spin_lock, flags);
-	list_for_each_entry(node, &crtc->user_event_list, list) {
-		if (node->event == event) {
+	list_for_each_entry(iter, &crtc->user_event_list, list) {
+		if (iter->event == event) {
+			node = iter;
+			break;
+		}
+	}
+	if (!node) {
+		spin_unlock_irqrestore(&crtc->spin_lock, flags);
+		mutex_unlock(&crtc->crtc_lock);
+		return 0;
+	}
+
+	/*
+	 * crtc is disabled, interrupts are cleared; remove from the list,
+	 * no need to disable/de-register.
+	 */
+	if (!crtc->enabled) {
+		list_del_init(&node->list);
+		spin_unlock_irqrestore(&crtc->spin_lock, flags);
+		mutex_unlock(&crtc->crtc_lock);
+		kfree(node);
+		return 0;
+	}
+	spin_unlock_irqrestore(&crtc->spin_lock, flags);
+
+	/* keep node linked across pm_runtime to avoid UAF on error/disable */
+	mutex_unlock(&crtc->crtc_lock);
+	ret = pm_runtime_resume_and_get(crtc_drm->dev->dev);
+	if (ret < 0) {
+		SDE_ERROR("failed to enable power resource %d\n", ret);
+		SDE_EVT32(ret, SDE_EVTLOG_ERROR);
+		return ret;
+	}
+
+	mutex_lock(&crtc->crtc_lock);
+	node = NULL;
+	spin_lock_irqsave(&crtc->spin_lock, flags);
+	list_for_each_entry(iter, &crtc->user_event_list, list) {
+		if (iter->event == event) {
+			node = iter;
 			list_del_init(&node->list);
-			found = true;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&crtc->spin_lock, flags);
 
-	/* event already disabled */
-	if (!found)
-		return 0;
-
-	/**
-	 * crtc is disabled interrupts are cleared remove from the list,
-	 * no need to disable/de-register.
-	 */
-	if (!crtc_drm->enabled) {
-		kfree(node);
+	if (!node) {
+		mutex_unlock(&crtc->crtc_lock);
+		pm_runtime_put_sync(crtc_drm->dev->dev);
 		return 0;
 	}
-	ret = pm_runtime_resume_and_get(crtc_drm->dev->dev);
-	if (ret < 0) {
-		SDE_ERROR("failed to enable power resource %d\n", ret);
-		SDE_EVT32(ret, SDE_EVTLOG_ERROR);
-		kfree(node);
-		return ret;
-	}
 
-	ret = node->func(crtc_drm, false, &node->irq);
-	if (ret) {
-		spin_lock_irqsave(&crtc->spin_lock, flags);
-		list_add_tail(&node->list, &crtc->user_event_list);
-		spin_unlock_irqrestore(&crtc->spin_lock, flags);
-	} else {
-		kfree(node);
+	if (crtc->enabled) {
+		ret = node->func(crtc_drm, false, &node->irq);
+		if (ret) {
+			spin_lock_irqsave(&crtc->spin_lock, flags);
+			list_add_tail(&node->list, &crtc->user_event_list);
+			spin_unlock_irqrestore(&crtc->spin_lock, flags);
+		}
 	}
+	mutex_unlock(&crtc->crtc_lock);
 
 	pm_runtime_put_sync(crtc_drm->dev->dev);
+	if (!ret)
+		kfree(node);
+
 	return ret;
 }
 
@@ -6691,6 +6797,9 @@ void sde_crtc_update_cont_splash_settings(struct drm_crtc *crtc)
 
 	/* update core clk value for initial state with cont-splash */
 	sde_crtc = to_sde_crtc(crtc);
+	mutex_lock(&sde_crtc->crtc_lock);
+	sde_crtc->cached_encoder_mask = crtc->state->encoder_mask;
+	mutex_unlock(&sde_crtc->crtc_lock);
 	rate = sde_power_clk_get_rate(&priv->phandle, kms->perf.clk_name);
 	sde_crtc->cur_perf.core_clk_rate = (rate > 0) ?
 					rate : kms->perf.max_core_clk_rate;
