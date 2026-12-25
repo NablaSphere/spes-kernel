@@ -96,11 +96,13 @@ int sde_core_irq_idx_lookup(struct sde_kms *sde_kms,
 static int _sde_core_irq_enable(struct sde_kms *sde_kms, int irq_idx)
 {
 	unsigned long irq_flags;
+	bool cb_empty = false;
 	int ret = 0;
 
 	if (!sde_kms || !sde_kms->hw_intr ||
 			!sde_kms->irq_obj.enable_counts ||
-			!sde_kms->irq_obj.irq_counts) {
+			!sde_kms->irq_obj.irq_counts ||
+			!sde_kms->irq_obj.irq_cb_tbl) {
 		SDE_ERROR("invalid params\n");
 		return -EINVAL;
 	}
@@ -116,19 +118,23 @@ static int _sde_core_irq_enable(struct sde_kms *sde_kms, int irq_idx)
 	SDE_EVT32(irq_idx,
 			atomic_read(&sde_kms->irq_obj.enable_counts[irq_idx]));
 
+	spin_lock_irqsave(&sde_kms->hw_intr->irq_lock, irq_flags);
 	if (atomic_inc_return(&sde_kms->irq_obj.enable_counts[irq_idx]) == 1) {
-		spin_lock_irqsave(&sde_kms->irq_obj.cb_lock, irq_flags);
+		spin_lock(&sde_kms->irq_obj.cb_lock);
 		/* empty callback list but interrupt is being enabled */
 		if (list_empty(&sde_kms->irq_obj.irq_cb_tbl[irq_idx]))
-			SDE_ERROR("enabling irq_idx=%d with no callback\n",
-					irq_idx);
-		spin_unlock_irqrestore(&sde_kms->irq_obj.cb_lock, irq_flags);
+			cb_empty = true;
+		spin_unlock(&sde_kms->irq_obj.cb_lock);
 
-		spin_lock_irqsave(&sde_kms->hw_intr->irq_lock, irq_flags);
 		ret = sde_kms->hw_intr->ops.enable_irq_nolock(
 				sde_kms->hw_intr, irq_idx);
-		spin_unlock_irqrestore(&sde_kms->hw_intr->irq_lock, irq_flags);
+		if (ret)
+			atomic_dec(&sde_kms->irq_obj.enable_counts[irq_idx]);
 	}
+	spin_unlock_irqrestore(&sde_kms->hw_intr->irq_lock, irq_flags);
+
+	if (cb_empty)
+		SDE_ERROR("enabling irq_idx=%d with no callback\n", irq_idx);
 
 	if (ret)
 		SDE_ERROR("Fail to enable IRQ for irq_idx:%d\n", irq_idx);
@@ -181,9 +187,12 @@ static int _sde_core_irq_disable(struct sde_kms *sde_kms, int irq_idx)
 
 	spin_lock_irqsave(&sde_kms->hw_intr->irq_lock, irq_flags);
 	if (atomic_add_unless(&sde_kms->irq_obj.enable_counts[irq_idx], -1, 0)
-		&& atomic_read(&sde_kms->irq_obj.enable_counts[irq_idx]) == 0)
+		&& atomic_read(&sde_kms->irq_obj.enable_counts[irq_idx]) == 0) {
 		ret = sde_kms->hw_intr->ops.disable_irq_nolock(
 				sde_kms->hw_intr, irq_idx);
+		if (ret)
+			atomic_inc(&sde_kms->irq_obj.enable_counts[irq_idx]);
+	}
 	spin_unlock_irqrestore(&sde_kms->hw_intr->irq_lock, irq_flags);
 
 	if (ret)
