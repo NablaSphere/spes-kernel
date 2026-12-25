@@ -6,7 +6,7 @@ Hardened Linux `4.19-cip` kernel for the Xiaomi Redmi Note 11 / NFC (`spes` / `s
 
 - **Devices:** Xiaomi Redmi Note 11 (`spes`, `spes-sm5602`) and Redmi Note 11 NFC (`spesn`)
 - **Platform:** Qualcomm `khaje` (SM6225 / Bengal)
-- **Device Tree:** `Angxddeep` (`LineageOS sm8250`) kernel/DTBO layout
+- **Device Tree:** `angelomds42` (`LineageOS sm8250`) kernel/DTBO layout
 - **Target ROMs:** AOSP-based custom ROMs (LineageOS, PixelOS, crDroid), preserving standard `/sys/class/power_supply/*` and `Charging_Adapter/pd_adapter` HAL ABIs
 - **Unsupported:** Murali device-tree ROMs
 
@@ -40,7 +40,7 @@ Hardened Linux `4.19-cip` kernel for the Xiaomi Redmi Note 11 / NFC (`spes` / `s
 ## References
 
 - [Linux CIP 4.19 (`linux-4.19.y-cip`)](https://git.kernel.org/pub/scm/linux/kernel/git/cip/linux-cip.git)
-- [Angxddeep/android_kernel_xiaomi_spes](https://github.com/Angxddeep/android_kernel_xiaomi_spes)
+- [knyplaygrnd/android_kernel_xiaomi_spes (`angelomds42`)](https://github.com/knyplaygrnd/android_kernel_xiaomi_spes)
 - [Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)
 - [simonpunk/susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu)
 - [maxsteeel/nomount](https://github.com/maxsteeel/nomount)
