@@ -1313,6 +1313,8 @@ static void _sde_cp_crtc_enable_hist_irq(struct sde_crtc *sde_crtc)
 	struct sde_hw_mixer *hw_lm;
 	struct sde_hw_dspp *hw_dspp = NULL;
 	struct sde_crtc_irq_info *node = NULL;
+	enum sde_crtc_irq_state prev_state = IRQ_NOINIT;
+	bool do_enable = false;
 	int i, irq_idx, ret = 0;
 	unsigned long flags;
 
@@ -1351,13 +1353,22 @@ static void _sde_cp_crtc_enable_hist_irq(struct sde_crtc *sde_crtc)
 
 	spin_lock_irqsave(&node->state_lock, flags);
 	if (node->state == IRQ_DISABLED) {
-		ret = sde_core_irq_enable(kms, &irq_idx, 1);
-		if (ret)
-			DRM_ERROR("failed to enable irq %d\n", irq_idx);
-		else
-			node->state = IRQ_ENABLED;
+		prev_state = node->state;
+		node->state = IRQ_ENABLED;
+		do_enable = true;
 	}
 	spin_unlock_irqrestore(&node->state_lock, flags);
+
+	if (do_enable) {
+		ret = sde_core_irq_enable(kms, &irq_idx, 1);
+		if (ret) {
+			DRM_ERROR("failed to enable irq %d\n", irq_idx);
+			spin_lock_irqsave(&node->state_lock, flags);
+			if (node->state == IRQ_ENABLED)
+				node->state = prev_state;
+			spin_unlock_irqrestore(&node->state_lock, flags);
+		}
+	}
 }
 
 static int sde_cp_crtc_checkfeature(struct sde_cp_node *prop_node,
@@ -3074,6 +3085,8 @@ int sde_cp_hist_interrupt(struct drm_crtc *crtc_drm, bool en,
 	struct sde_hw_dspp *hw_dspp = NULL;
 	struct sde_crtc *crtc;
 	struct sde_crtc_irq_info *node = NULL;
+	enum sde_crtc_irq_state prev_state = IRQ_NOINIT;
+	bool do_enable = false;
 	int i, irq_idx, ret = 0;
 	unsigned long flags;
 
@@ -3152,16 +3165,24 @@ int sde_cp_hist_interrupt(struct drm_crtc *crtc_drm, bool en,
 
 	spin_lock_irqsave(&node->state_lock, flags);
 	if (node->state == IRQ_DISABLED || node->state == IRQ_NOINIT) {
+		prev_state = node->state;
+		node->state = IRQ_ENABLED;
+		do_enable = true;
+	}
+	spin_unlock_irqrestore(&node->state_lock, flags);
+
+	if (do_enable) {
 		ret = sde_core_irq_enable(kms, &irq_idx, 1);
 		if (ret) {
 			DRM_ERROR("enable irq %d error %d\n", irq_idx, ret);
+			spin_lock_irqsave(&node->state_lock, flags);
+			if (node->state == IRQ_ENABLED)
+				node->state = prev_state;
+			spin_unlock_irqrestore(&node->state_lock, flags);
 			sde_core_irq_unregister_callback(kms,
 				irq_idx, hist_irq);
-		} else {
-			node->state = IRQ_ENABLED;
 		}
 	}
-	spin_unlock_irqrestore(&node->state_lock, flags);
 
 exit:
 	return ret;

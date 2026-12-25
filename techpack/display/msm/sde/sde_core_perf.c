@@ -7,13 +7,16 @@
 
 #include <linux/debugfs.h>
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/sort.h>
 #include <linux/clk.h>
 #include <linux/bitmap.h>
 #include <linux/sde_rsc.h>
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/llcc-qcom.h>
+#include <drm/drm_atomic.h>
 
 #include "msm_prop.h"
 
@@ -91,7 +94,10 @@ static void _sde_core_perf_calc_doze_suspend(struct drm_crtc *crtc,
 	struct sde_crtc_state *new_cstate, *old_cstate;
 	struct sde_core_perf_params *old_perf;
 	struct drm_connector *conn = NULL;
+	struct drm_connector_state *conn_state;
 	struct sde_connector *c_conn = NULL;
+	struct sde_connector *log_c_conn = NULL;
+	int lp = 0, log_lp = 0;
 	bool is_doze_suspend = false;
 	int i;
 
@@ -123,7 +129,7 @@ static void _sde_core_perf_calc_doze_suspend(struct drm_crtc *crtc,
 		perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI] =
 		  old_perf->max_per_pipe_ib[SDE_POWER_HANDLE_DBUS_ID_EBI];
 
-		if (!old_perf->core_clk_rate)
+		if (!perf->core_clk_rate)
 			perf->core_clk_rate = old_perf->core_clk_rate;
 
 		for (i = 0; i < new_cstate->num_connectors; i++) {
@@ -131,19 +137,31 @@ static void _sde_core_perf_calc_doze_suspend(struct drm_crtc *crtc,
 			if (!conn)
 				continue;
 			c_conn = to_sde_connector(conn);
+			conn_state = state->state ?
+				drm_atomic_get_new_connector_state(state->state,
+								   conn) : NULL;
+			if (!conn_state)
+				conn_state = conn->state;
+			lp = conn_state ?
+				sde_connector_get_property(conn_state,
+						CONNECTOR_PROP_LP) : 0;
+			log_c_conn = c_conn;
+			log_lp = lp;
 			if ((c_conn->dpms_mode == DRM_MODE_DPMS_ON) &&
-			   (sde_connector_get_lp(conn) == SDE_MODE_DPMS_LP2))
+			   (lp == SDE_MODE_DPMS_LP2)) {
 				is_doze_suspend = true;
+				break;
+			}
 		}
 
-		if (!is_doze_suspend && conn && c_conn)
+		if (!is_doze_suspend && log_c_conn)
 			SDE_ERROR("No BW, planes:%x dpms_mode:%d lpmode:%d\n",
-				state->plane_mask, c_conn->dpms_mode,
-				sde_connector_get_lp(conn));
-		if (conn && c_conn)
-			SDE_EVT32(state->plane_mask, c_conn->dpms_mode,
-				sde_connector_get_lp(conn), is_doze_suspend,
-				SDE_EVTLOG_ERROR);
+				state->plane_mask, log_c_conn->dpms_mode,
+				log_lp);
+		if (log_c_conn)
+			SDE_EVT32(state->plane_mask, log_c_conn->dpms_mode,
+				log_lp, is_doze_suspend,
+				is_doze_suspend ? 0 : SDE_EVTLOG_ERROR);
 	}
 }
 
@@ -255,8 +273,9 @@ static void _sde_core_perf_calc_crtc(struct sde_kms *kms,
 int sde_core_perf_crtc_check(struct drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
-	u32 bw, threshold;
-	u64 bw_sum_of_intfs = 0;
+	u32 threshold, rem;
+	u64 bw_sum_of_intfs = 0, bw_kb, threshold_bytes;
+	bool bw_overflow;
 	enum sde_crtc_client_type curr_client_type;
 	struct sde_crtc_state *sde_cstate;
 	struct drm_crtc *tmp_crtc;
@@ -282,6 +301,7 @@ int sde_core_perf_crtc_check(struct drm_crtc *crtc,
 	for (i = SDE_POWER_HANDLE_DBUS_ID_MNOC;
 			i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++) {
 		bw_sum_of_intfs = sde_cstate->new_perf.bw_ctl[i];
+		bw_overflow = false;
 		curr_client_type = sde_crtc_get_client_type(crtc);
 
 		drm_for_each_crtc(tmp_crtc, crtc->dev) {
@@ -300,27 +320,34 @@ int sde_core_perf_crtc_check(struct drm_crtc *crtc,
 				 * For bw check only use the bw if the
 				 * atomic property has been already set
 				 */
-				if (tmp_cstate->bw_control)
-					bw_sum_of_intfs +=
-						tmp_cstate->new_perf.bw_ctl[i];
+				if (tmp_cstate->bw_control &&
+				    check_add_overflow(bw_sum_of_intfs,
+					tmp_cstate->new_perf.bw_ctl[i],
+					&bw_sum_of_intfs)) {
+					bw_sum_of_intfs = U64_MAX;
+					bw_overflow = true;
+				}
 			}
 		}
 
-		/* convert bandwidth to kb */
-		bw = DIV_ROUND_UP_ULL(bw_sum_of_intfs, 1000);
-		SDE_DEBUG("calculated bandwidth=%uk\n", bw);
+		/* convert bandwidth to kb without 64-bit wrap */
+		bw_kb = div_u64_rem(bw_sum_of_intfs, 1000, &rem);
+		if (rem)
+			bw_kb++;
+		SDE_DEBUG("calculated bandwidth=%lluk\n", bw_kb);
 
 		threshold = kms->catalog->perf.max_bw_high;
+		threshold_bytes = (u64)threshold * 1000ULL;
 
-		SDE_DEBUG("final threshold bw limit = %d\n", threshold);
+		SDE_DEBUG("final threshold bw limit = %u\n", threshold);
 
 		if (!sde_cstate->bw_control) {
 			SDE_DEBUG("bypass bandwidth check\n");
 		} else if (!threshold) {
 			SDE_ERROR("no bandwidth limits specified\n");
 			return -E2BIG;
-		} else if (bw > threshold) {
-			SDE_ERROR("exceeds bandwidth: %ukb > %ukb\n", bw,
+		} else if (bw_overflow || bw_sum_of_intfs > threshold_bytes) {
+			SDE_ERROR("exceeds bandwidth: %llukb > %ukb\n", bw_kb,
 					threshold);
 			return -E2BIG;
 		}
