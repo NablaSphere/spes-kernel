@@ -120,11 +120,11 @@ void sde_fence_prepare(struct sde_fence_context *fence);
 /**
  * sde_fence_create - create output fence object
  * @fence: Pointer fence container
- * @val: Pointer to output value variable, fence fd will be placed here
+ * @val: User pointer to output value variable, fence fd will be placed here
  * @offset: Fence signal commit offset, e.g., +1 to signal on next commit
  * Returns: Zero on success
  */
-int sde_fence_create(struct sde_fence_context *fence, uint64_t *val,
+int sde_fence_create(struct sde_fence_context *fence, uint64_t __user *val,
 							uint32_t offset);
 
 /**
@@ -209,7 +209,7 @@ static inline void sde_fence_prepare(struct sde_fence_context *fence)
 }
 
 static inline int sde_fence_create(struct sde_fence_context *fence,
-						uint64_t *val, uint32_t offset)
+					uint64_t __user *val, uint32_t offset)
 {
 	return 0;
 }
