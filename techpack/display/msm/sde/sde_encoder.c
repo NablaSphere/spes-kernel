@@ -2555,11 +2555,13 @@ static int _sde_encoder_rc_stop(struct drm_encoder *drm_enc,
 {
 	int ret = 0;
 
-	/* cancel vsync event work, esd trigger work, and timer */
-	kthread_cancel_work_sync(&sde_enc->vsync_event_work);
-	kthread_cancel_work_sync(&sde_enc->esd_trigger_work);
+	/* stop timer before and after canceling vsync event work */
 	if (sde_enc->disp_info.intf_type == DRM_MODE_CONNECTOR_DSI)
 		del_timer_sync(&sde_enc->vsync_event_timer);
+	kthread_cancel_work_sync(&sde_enc->vsync_event_work);
+	if (sde_enc->disp_info.intf_type == DRM_MODE_CONNECTOR_DSI)
+		del_timer_sync(&sde_enc->vsync_event_timer);
+	kthread_cancel_work_sync(&sde_enc->esd_trigger_work);
 
 	mutex_lock(&sde_enc->rc_lock);
 	/* return if the resource control is already in OFF state */
@@ -2599,7 +2601,7 @@ end:
 }
 
 static int _sde_encoder_rc_pre_modeset(struct drm_encoder *drm_enc,
-	u32 sw_event, struct sde_encoder_virt *sde_enc)
+	u32 sw_event, struct sde_encoder_virt *sde_enc, bool is_vid_mode)
 {
 	int ret = 0;
 
@@ -2614,6 +2616,15 @@ static int _sde_encoder_rc_pre_modeset(struct drm_encoder *drm_enc,
 		SDE_EVT32(DRMID(drm_enc), sw_event, sde_enc->rc_state,
 			SDE_EVTLOG_FUNC_CASE5);
 		goto end;
+	} else if (is_vid_mode && sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE) {
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		struct sde_kms *sde_kms = to_sde_kms(priv->kms);
+
+		_sde_encoder_irq_control(drm_enc, true);
+		sde_kms_update_pm_qos_irq_request(sde_kms, true, false);
+		SDE_EVT32(DRMID(drm_enc), sw_event, sde_enc->rc_state,
+			SDE_ENC_RC_STATE_ON, SDE_EVTLOG_FUNC_CASE5);
+		sde_enc->rc_state = SDE_ENC_RC_STATE_ON;
 	} else if (sde_enc->rc_state != SDE_ENC_RC_STATE_ON) {
 		/* enable all the clks and resources */
 		ret = _sde_encoder_resource_control_helper(drm_enc,
@@ -2786,20 +2797,27 @@ static int _sde_encoder_rc_early_wakeup(struct drm_encoder *drm_enc,
 					msecs_to_jiffies(
 					IDLE_POWERCOLLAPSE_DURATION));
 	} else if (sde_enc->rc_state == SDE_ENC_RC_STATE_IDLE) {
-		/* enable all the clks and resources */
-		ret = _sde_encoder_resource_control_helper(drm_enc,
-				true);
-		if (ret) {
-			SDE_ERROR_ENC(sde_enc,
-					"sw_event:%d, rc in state %d\n",
-					sw_event, sde_enc->rc_state);
-			SDE_EVT32(DRMID(drm_enc), sw_event,
-					sde_enc->rc_state,
-					SDE_EVTLOG_ERROR);
-			goto end;
-		}
+		if (is_vid_mode) {
+			struct sde_kms *sde_kms = to_sde_kms(priv->kms);
 
-		_sde_encoder_update_rsc_client(drm_enc, true);
+			_sde_encoder_irq_control(drm_enc, true);
+			sde_kms_update_pm_qos_irq_request(sde_kms, true, false);
+		} else {
+			/* enable all the clks and resources */
+			ret = _sde_encoder_resource_control_helper(drm_enc,
+					true);
+			if (ret) {
+				SDE_ERROR_ENC(sde_enc,
+						"sw_event:%d, rc in state %d\n",
+						sw_event, sde_enc->rc_state);
+				SDE_EVT32(DRMID(drm_enc), sw_event,
+						sde_enc->rc_state,
+						SDE_EVTLOG_ERROR);
+				goto end;
+			}
+
+			_sde_encoder_update_rsc_client(drm_enc, true);
+		}
 
 		/*
 		 * In some cases, commit comes with slight delay
@@ -2875,7 +2893,8 @@ static int sde_encoder_resource_control(struct drm_encoder *drm_enc,
 		ret = _sde_encoder_rc_stop(drm_enc, sw_event, sde_enc);
 		break;
 	case SDE_ENC_RC_EVENT_PRE_MODESET:
-		ret = _sde_encoder_rc_pre_modeset(drm_enc, sw_event, sde_enc);
+		ret = _sde_encoder_rc_pre_modeset(drm_enc, sw_event, sde_enc,
+				is_vid_mode);
 		break;
 	case SDE_ENC_RC_EVENT_POST_MODESET:
 		ret = _sde_encoder_rc_post_modeset(drm_enc, sw_event, sde_enc);
@@ -3974,7 +3993,7 @@ int sde_encoder_idle_request(struct drm_encoder *drm_enc)
  * phys: Pointer to physical encoder structure
  * extra_flush: Additional bit mask to include in flush trigger
  */
-static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
+static inline bool _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 		struct sde_encoder_phys *phys,
 		struct sde_ctl_flush_cfg *extra_flush)
 {
@@ -3982,12 +4001,13 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 	unsigned long lock_flags;
 	struct sde_encoder_virt *sde_enc;
 	int pend_ret_fence_cnt;
+	u32 i, pending_kickoff_cnt = 0;
 	struct sde_connector *c_conn;
 
 	if (!drm_enc || !phys) {
 		SDE_ERROR("invalid argument(s), drm_enc %d, phys_enc %d\n",
 				!drm_enc, !phys);
-		return;
+		return false;
 	}
 
 	sde_enc = to_sde_encoder_virt(drm_enc);
@@ -3995,13 +4015,13 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 
 	if (!phys->hw_pp) {
 		SDE_ERROR("invalid pingpong hw\n");
-		return;
+		return false;
 	}
 
 	ctl = phys->hw_ctl;
 	if (!ctl || !phys->ops.trigger_flush) {
 		SDE_ERROR("missing ctl/trigger cb\n");
-		return;
+		return false;
 	}
 
 	if (phys->split_role == ENC_ROLE_SKIP) {
@@ -4009,7 +4029,7 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 				"skip flush pp%d ctl%d\n",
 				phys->hw_pp->idx - PINGPONG_0,
 				ctl->idx - CTL_0);
-		return;
+		return false;
 	}
 
 	/* update pending counts and trigger kickoff ctl flush atomically */
@@ -4019,6 +4039,24 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 		atomic_inc(&phys->pending_retire_fence_cnt);
 
 	pend_ret_fence_cnt = atomic_read(&phys->pending_retire_fence_cnt);
+
+	if (!extra_flush) {
+		pending_kickoff_cnt = sde_encoder_phys_inc_pending(phys);
+	} else {
+		for (i = 0; i < sde_enc->num_phys_encs; i++) {
+			struct sde_encoder_phys *p = sde_enc->phys_encs[i];
+
+			if (p && p->enable_state != SDE_ENC_DISABLED &&
+					p->ops.needs_single_flush &&
+					p->ops.needs_single_flush(p)) {
+				pending_kickoff_cnt =
+					sde_encoder_phys_inc_pending(p);
+				SDE_EVT32(pending_kickoff_cnt,
+					extra_flush->pending_flush_mask,
+					SDE_EVTLOG_FUNC_CASE2);
+			}
+		}
+	}
 
 	if (phys->hw_intf && phys->hw_intf->cap->type == INTF_DP &&
 			ctl->ops.update_bitmask_periph) {
@@ -4041,8 +4079,12 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 		ctl->ops.update_pending_flush(ctl, extra_flush);
 
 	phys->ops.trigger_flush(phys);
+	wmb();
 
 	spin_unlock_irqrestore(&sde_enc->enc_spinlock, lock_flags);
+
+	if (!extra_flush)
+		SDE_EVT32(pending_kickoff_cnt, SDE_EVTLOG_FUNC_CASE1);
 
 	if (ctl->ops.get_pending_flush) {
 		struct sde_ctl_flush_cfg pending_flush = {0,};
@@ -4057,6 +4099,8 @@ static inline void _sde_encoder_trigger_flush(struct drm_encoder *drm_enc,
 				ctl->idx - CTL_0,
 				pend_ret_fence_cnt);
 	}
+
+	return true;
 }
 
 /**
@@ -4190,6 +4234,7 @@ static void _sde_encoder_kickoff_phys(struct sde_encoder_virt *sde_enc)
 	struct sde_kms *sde_kms = NULL;
 	struct sde_crtc_misr_info crtc_misr_info = {false, 0};
 	bool is_regdma_blocking = false, is_vid_mode = false;
+	bool single_flush_triggered = false;
 
 	if (!sde_enc) {
 		SDE_ERROR("invalid encoder\n");
@@ -4233,28 +4278,27 @@ static void _sde_encoder_kickoff_phys(struct sde_encoder_virt *sde_enc)
 		ctl = sde_enc->cur_master->hw_ctl;
 		if (ctl->ops.reg_dma_flush)
 			ctl->ops.reg_dma_flush(ctl, is_regdma_blocking);
-		_sde_encoder_trigger_flush(&sde_enc->base, sde_enc->cur_master,
-						&pending_flush);
+		single_flush_triggered = _sde_encoder_trigger_flush(
+				&sde_enc->base, sde_enc->cur_master,
+				&pending_flush);
 	}
 
-	/* update pending_kickoff_cnt AFTER flush but before trigger start */
-	for (i = 0; i < sde_enc->num_phys_encs; i++) {
-		struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
+	/* update pending_kickoff_cnt if single-flush skipped trigger_flush */
+	if (!single_flush_triggered) {
+		for (i = 0; i < sde_enc->num_phys_encs; i++) {
+			struct sde_encoder_phys *phys = sde_enc->phys_encs[i];
 
-		if (!phys || phys->enable_state == SDE_ENC_DISABLED)
-			continue;
+			if (!phys || phys->enable_state == SDE_ENC_DISABLED)
+				continue;
 
-		if (!phys->ops.needs_single_flush ||
-				!phys->ops.needs_single_flush(phys)) {
-			pending_kickoff_cnt =
+			if (phys->ops.needs_single_flush &&
+					phys->ops.needs_single_flush(phys)) {
+				pending_kickoff_cnt =
 					sde_encoder_phys_inc_pending(phys);
-			SDE_EVT32(pending_kickoff_cnt, SDE_EVTLOG_FUNC_CASE1);
-		} else {
-			pending_kickoff_cnt =
-					sde_encoder_phys_inc_pending(phys);
-			SDE_EVT32(pending_kickoff_cnt,
+				SDE_EVT32(pending_kickoff_cnt,
 					pending_flush.pending_flush_mask,
 					SDE_EVTLOG_FUNC_CASE2);
+			}
 		}
 	}
 
@@ -5073,6 +5117,7 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool is_error)
 	}
 
 	if (sde_enc->disp_info.intf_type == DRM_MODE_CONNECTOR_DSI &&
+			_sde_encoder_is_autorefresh_enabled(sde_enc) &&
 			!_sde_encoder_wakeup_time(drm_enc, &wakeup_time)) {
 		SDE_EVT32_VERBOSE(ktime_to_ms(wakeup_time));
 		mod_timer(&sde_enc->vsync_event_timer,
