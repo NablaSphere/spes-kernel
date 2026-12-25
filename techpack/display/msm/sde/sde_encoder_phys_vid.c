@@ -1087,7 +1087,7 @@ static int sde_encoder_phys_vid_poll_for_active_region(
 	struct sde_encoder_phys_vid *vid_enc;
 	struct intf_timing_params *timing;
 	struct drm_display_mode mode;
-	u32 line_cnt, v_inactive, poll_time_us, trial = 0;
+	u32 line_cnt, v_start, v_end, poll_time_us, trial = 0;
 
 	if (!phys_enc || !phys_enc->hw_intf ||
 				!phys_enc->hw_intf->ops.get_line_count)
@@ -1101,18 +1101,25 @@ static int sde_encoder_phys_vid_poll_for_active_region(
 	if (!programmable_fetch_get_num_lines(vid_enc, timing, false))
 		return 0;
 
+	if (!mode.vrefresh)
+		return -EINVAL;
+
 	poll_time_us = DIV_ROUND_UP(1000000, mode.vrefresh) / MAX_POLL_CNT;
-	v_inactive = timing->v_front_porch + timing->v_back_porch +
-						timing->vsync_pulse_width;
+	if (!poll_time_us)
+		poll_time_us = 1;
+	v_start = timing->v_back_porch + timing->vsync_pulse_width;
+	v_end = v_start + timing->height;
 
 	do {
 		usleep_range(poll_time_us, poll_time_us + 5);
 		line_cnt = phys_enc->hw_intf->ops.get_line_count(
 							phys_enc->hw_intf);
+		if (line_cnt >= v_start && line_cnt < v_end)
+			return 0;
 		trial++;
-	} while ((trial < MAX_POLL_CNT) || (line_cnt < v_inactive));
+	} while (trial < MAX_POLL_CNT);
 
-	return (trial >= MAX_POLL_CNT) ? -ETIMEDOUT : 0;
+	return -ETIMEDOUT;
 }
 
 static void sde_encoder_phys_vid_handle_post_kickoff(
@@ -1233,43 +1240,62 @@ static int sde_encoder_phys_vid_wait_for_active(
 	struct sde_encoder_phys_vid *vid_enc;
 	u32 ln_cnt, min_ln_cnt, active_lns_cnt;
 	u32 clk_period, time_of_line;
-	u32 delay, retry = MAX_POLL_CNT;
+	u64 delay_us;
+	u32 delay, retry;
 
-	vid_enc =  to_sde_encoder_phys_vid(phys_enc);
+	if (!phys_enc) {
+		SDE_ERROR("invalid phys_enc\n");
+		return -EINVAL;
+	}
+
+	vid_enc = to_sde_encoder_phys_vid(phys_enc);
 
 	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.get_line_count) {
 		SDE_ERROR_VIDENC(vid_enc, "invalid vid_enc params\n");
 		return -EINVAL;
 	}
 
+	if (phys_enc->enable_state == SDE_ENC_DISABLED ||
+			phys_enc->enable_state == SDE_ENC_DISABLING) {
+		SDE_DEBUG_VIDENC(vid_enc, "vid_enc not enabled, state=%d\n",
+				phys_enc->enable_state);
+		return -EWOULDBLOCK;
+	}
+
 	mode = phys_enc->cached_mode;
+	if (!mode.clock) {
+		SDE_ERROR_VIDENC(vid_enc, "invalid mode clock\n");
+		return -EINVAL;
+	}
 
 	/*
 	 * calculate clk_period as pico second to maintain good
 	 * accuracy with high pclk rate and this number is in 17 bit
 	 * range.
 	 */
-	clk_period = DIV_ROUND_UP_ULL(1000000000, mode.clock);
+	clk_period = DIV_ROUND_UP_ULL(1000000000ULL, mode.clock);
 	if (!clk_period) {
 		SDE_ERROR_VIDENC(vid_enc, "Unable to calculate clock period\n");
 		return -EINVAL;
 	}
 
-	min_ln_cnt = (mode.vtotal - mode.vsync_start) +
-		(mode.vsync_end - mode.vsync_start);
+	min_ln_cnt = mode.vtotal - mode.vsync_start;
 	active_lns_cnt = mode.vdisplay;
 	time_of_line = mode.htotal * clk_period;
 
 	/* delay in micro seconds */
-	delay = (time_of_line * (min_ln_cnt +
-		(mode.vsync_start - mode.vdisplay))) / 1000000;
+	delay_us = div_u64((u64)time_of_line * (min_ln_cnt +
+		(mode.vsync_start - mode.vdisplay)), 1000000);
 
 	/*
 	 * Wait for max delay before
 	 * polling to check active region
 	 */
-	if (delay > POLL_TIME_USEC_FOR_LN_CNT)
-		delay = POLL_TIME_USEC_FOR_LN_CNT;
+	delay = (delay_us > POLL_TIME_USEC_FOR_LN_CNT) ?
+			POLL_TIME_USEC_FOR_LN_CNT : (u32)delay_us;
+	retry = clamp_t(u32,
+			DIV_ROUND_UP_ULL(delay_us, POLL_TIME_USEC_FOR_LN_CNT) + 2,
+			MAX_POLL_CNT, 32);
 
 	while (retry) {
 		ln_cnt = phys_enc->hw_intf->ops.get_line_count(
