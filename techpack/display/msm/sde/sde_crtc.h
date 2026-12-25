@@ -303,6 +303,7 @@ struct sde_crtc {
 
 	struct drm_pending_vblank_event *event;
 	u32 vsync_count;
+	bool drm_requested_vblank;
 
 	struct msm_property_info property_info;
 	struct msm_property_data property_data[CRTC_PROP_COUNT];

@@ -2160,7 +2160,6 @@ void sde_cp_crtc_resume(struct drm_crtc *crtc)
 void sde_cp_crtc_clear(struct drm_crtc *crtc)
 {
 	struct sde_crtc *sde_crtc = NULL;
-	unsigned long flags;
 	u32 i = 0;
 
 	if (!crtc) {
@@ -2180,10 +2179,6 @@ void sde_cp_crtc_clear(struct drm_crtc *crtc)
 	list_del_init(&sde_crtc->ad_dirty);
 	sde_crtc->cp_pu_feature_mask = 0;
 	mutex_unlock(&sde_crtc->crtc_cp_lock);
-
-	spin_lock_irqsave(&sde_crtc->spin_lock, flags);
-	list_del_init(&sde_crtc->user_event_list);
-	spin_unlock_irqrestore(&sde_crtc->spin_lock, flags);
 
 	for (i = 0; i < sde_crtc->ltm_buffer_cnt; i++) {
 		if (sde_crtc->ltm_buffers[i]) {
