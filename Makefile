@@ -1017,6 +1017,8 @@ ifeq ($(CONFIG_RELR),y)
 LDFLAGS_vmlinux	+= $(call ld-option,--pack-dyn-relocs=relr,-z pack-relative-relocs)
 endif
 
+LDFLAGS_vmlinux	+= -O2
+
 # insure the checker run with the right endianness
 CHECKFLAGS += $(if $(CONFIG_CPU_BIG_ENDIAN),-mbig-endian,-mlittle-endian)
 
