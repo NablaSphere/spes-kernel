@@ -19,10 +19,10 @@
 #include "ss/symtab.h"
 #include "compat/kernel_compat.h" // Add check Huawei Device
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE)
 extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);
 extern int susfs_add_sus_type(const char *secctx, u32 type_value);
-#endif // #ifdef CONFIG_KSU_SUSFS
+#endif
 
 #define KSU_SUPPORT_ADD_TYPE
 
@@ -353,9 +353,9 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
                 return false;
         }
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE)
         susfs_add_sus_avd_allowed_by_type(src->value, tgt->value, cls->value, node->datum.u.data);
-#endif // #ifdef CONFIG_KSU_SUSFS
+#endif
 
         if (invert) {
             if (perm)
@@ -780,9 +780,9 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
         ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
     }
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE)
     susfs_add_sus_type(type_name, type->value);
-#endif // #ifdef CONFIG_KSU_SUSFS
+#endif
     return true;
 
     // safe? because only huawei do this fucking things
