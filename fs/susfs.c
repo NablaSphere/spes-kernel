@@ -69,19 +69,37 @@ static inline void *susfs_kvmalloc(size_t size, gfp_t flags)
 #endif
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
-DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
-#define SUSFS_LOGI(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGE(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGI_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
-#define SUSFS_LOGE_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err_ratelimited("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+static DEFINE_STATIC_KEY_FALSE(susfs_is_log_enabled);
+#define SUSFS_LOGI(fmt, ...) \
+	do { \
+		if (static_branch_unlikely(&susfs_is_log_enabled)) \
+			pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); \
+	} while (0)
+#define SUSFS_LOGE(fmt, ...) \
+	do { \
+		if (static_branch_unlikely(&susfs_is_log_enabled)) \
+			pr_err("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); \
+	} while (0)
+#define SUSFS_LOGI_RL(fmt, ...) \
+	do { \
+		if (static_branch_unlikely(&susfs_is_log_enabled)) \
+			pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); \
+	} while (0)
+#define SUSFS_LOGE_RL(fmt, ...) \
+	do { \
+		if (static_branch_unlikely(&susfs_is_log_enabled)) \
+			pr_err_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__); \
+	} while (0)
 #else
-#define SUSFS_LOGI(fmt, ...)
-#define SUSFS_LOGE(fmt, ...)
+#define SUSFS_LOGI(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define SUSFS_LOGE(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define SUSFS_LOGI_RL(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define SUSFS_LOGE_RL(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
 #endif
 
 /* selinux hide */
 static DEFINE_MUTEX(susfs_mutex_lock_sus_type);
-static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
+static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 6);
 
 struct st_susfs_sus_type_hlist {
 	struct hlist_node                       node;
@@ -129,7 +147,8 @@ bool susfs_is_sus_type_rcu(u32 type_value) {
 }
 
 static DEFINE_MUTEX(susfs_mutex_lock_sus_avd_allowed_hlist);
-static DEFINE_HASHTABLE(SUS_AVD_ALLOWED_HLIST, 16);
+/* Unused while BakaSU selinux_hide_auto.c is active; bump to 14-16 if SUSFS selinux_hide hooks are added. */
+static DEFINE_HASHTABLE(SUS_AVD_ALLOWED_HLIST, 8);
 
 struct susfs_sus_av_rule {
 	struct hlist_node node;
@@ -170,7 +189,7 @@ int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 or
 		}
 	}
 
-	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry) {
 		err = -ENOMEM;
 		goto unlock;
@@ -917,7 +936,7 @@ out_copy_to_user:
 /* sus_kstat */
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 static DEFINE_MUTEX(susfs_mutex_lock_sus_kstat);
-static DEFINE_HASHTABLE(SUS_KSTAT_HLIST, 14);
+static DEFINE_HASHTABLE(SUS_KSTAT_HLIST, 10);
 
 extern int calculate_f_flags_wrapper(struct vfsmount *mnt);
 extern int statfs_by_dentry_wrapper(struct dentry *dentry, struct kstatfs *buf);
@@ -1442,11 +1461,15 @@ void susfs_enable_log(void __user **user_info) {
 	}
 
 	if (info.enabled) {
-		static_branch_enable(&susfs_is_log_enabled);
-		pr_info("susfs: enable logging to kernel");
+		if (!static_key_enabled(&susfs_is_log_enabled)) {
+			static_branch_enable(&susfs_is_log_enabled);
+			pr_info("susfs: enable logging to kernel\n");
+		}
 	} else {
-		static_branch_disable(&susfs_is_log_enabled);
-		pr_info("susfs: disable logging to kernel");
+		if (static_key_enabled(&susfs_is_log_enabled)) {
+			static_branch_disable(&susfs_is_log_enabled);
+			pr_info("susfs: disable logging to kernel\n");
+		}
 	}
 
 	info.err = 0;
@@ -1553,7 +1576,7 @@ void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m) {
 /* open_redirect */
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 static DEFINE_MUTEX(susfs_mutex_lock_open_redirect);
-static DEFINE_HASHTABLE(OPEN_REDIRECT_HLIST, 14);
+static DEFINE_HASHTABLE(OPEN_REDIRECT_HLIST, 10);
 DEFINE_SRCU(susfs_srcu_open_redirect);
 
 void susfs_add_open_redirect(void __user **user_info) {
