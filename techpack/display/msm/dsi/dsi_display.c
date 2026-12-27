@@ -1112,7 +1112,7 @@ int dsi_display_set_power(struct drm_connector *connector,
 {
 	struct dsi_display *display = disp;
 	struct drm_panel *drm_panel;
-	struct drm_panel_notifier notify_data;
+	struct drm_panel_notifier notify_data = { 0 };
 	int rc = 0;
 
 	if (!display || !display->panel) {
