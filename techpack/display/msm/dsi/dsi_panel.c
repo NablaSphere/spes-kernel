@@ -4133,6 +4133,24 @@ error:
 	return rc;
 }
 
+static void dsi_panel_disable_hbm_for_lp_locked(struct dsi_panel *panel)
+{
+	int rc = 0;
+
+	if (!panel->hbm_active)
+		return;
+
+	if (panel->cur_mode && panel->cur_mode->priv_info &&
+	    panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_DISP_HBM_OFF].count) {
+		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_DISP_HBM_OFF);
+		if (rc)
+			DSI_ERR("[%s] failed to send DSI_CMD_SET_DISP_HBM_OFF cmd, rc=%d\n",
+				panel->name, rc);
+	}
+	if (!rc)
+		panel->hbm_active = false;
+}
+
 int dsi_panel_set_lp1(struct dsi_panel *panel)
 {
 	int rc = 0;
@@ -4145,6 +4163,8 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
+
+	dsi_panel_disable_hbm_for_lp_locked(panel);
 
 	/*
 	 * Consider LP1->LP2->LP1.
@@ -4179,6 +4199,8 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 	if (!panel->panel_initialized)
 		goto exit;
 
+	dsi_panel_disable_hbm_for_lp_locked(panel);
+
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP2);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP2 cmd, rc=%d\n",
@@ -4210,9 +4232,22 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_NORMAL);
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_NOLP);
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
 		       panel->name, rc);
+		goto exit;
+	}
+
+	if (panel->hbm_mode && !panel->hbm_active) {
+		int hbm_rc = dsi_panel_apply_hbm_mode_locked(panel,
+				panel->hbm_mode);
+
+		if (hbm_rc)
+			DSI_ERR("[%s] failed to restore hbm mode %d on nolp, rc=%d\n",
+				panel->name, panel->hbm_mode, hbm_rc);
+		else
+			panel->hbm_active = true;
+	}
 exit:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -4563,8 +4598,6 @@ int dsi_panel_enable(struct dsi_panel *panel)
 		       panel->name, rc);
 	} else {
 		panel->panel_initialized = true;
-		if (panel->hbm_mode)
-			dsi_panel_apply_hbm_mode_locked(panel, panel->hbm_mode);
 	}
 	mutex_unlock(&panel->panel_lock);
 
@@ -4593,16 +4626,15 @@ error:
 	return rc;
 }
 
-int dsi_panel_apply_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode)
-{
-	static const enum dsi_cmd_set_type type_map[] = {
-		DSI_CMD_SET_DISP_HBM_OFF,
-		DSI_CMD_SET_DISP_HBM_ON,
-		DSI_CMD_SET_HBM1_ON,
-		DSI_CMD_SET_HBM2_ON
-	};
-	int rc;
+static const enum dsi_cmd_set_type dsi_panel_hbm_cmd_map[] = {
+	DSI_CMD_SET_DISP_HBM_OFF,
+	DSI_CMD_SET_DISP_HBM_ON,
+	DSI_CMD_SET_HBM1_ON,
+	DSI_CMD_SET_HBM2_ON
+};
 
+int dsi_panel_validate_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode)
+{
 	if (!panel) {
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
@@ -4613,20 +4645,30 @@ int dsi_panel_apply_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode)
 		return -EINVAL;
 	}
 
-	if (hbm_mode < 0 || hbm_mode >= (int)ARRAY_SIZE(type_map)) {
+	if (hbm_mode < 0 || hbm_mode >= (int)ARRAY_SIZE(dsi_panel_hbm_cmd_map)) {
 		DSI_ERR("hbm_mode %d out of range\n", hbm_mode);
 		return -EINVAL;
 	}
 
 	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
-	    !panel->cur_mode->priv_info->cmd_sets[type_map[hbm_mode]].count) {
+	    !panel->cur_mode->priv_info->cmd_sets[dsi_panel_hbm_cmd_map[hbm_mode]].count) {
 		DSI_ERR("[%s] hbm_mode %d not supported\n",
 			panel->name, hbm_mode);
 		return -EOPNOTSUPP;
 	}
 
-	rc = dsi_panel_tx_cmd_set(panel, type_map[hbm_mode]);
-	return rc;
+	return 0;
+}
+
+int dsi_panel_apply_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode)
+{
+	int rc;
+
+	rc = dsi_panel_validate_hbm_mode_locked(panel, hbm_mode);
+	if (rc)
+		return rc;
+
+	return dsi_panel_tx_cmd_set(panel, dsi_panel_hbm_cmd_map[hbm_mode]);
 }
 
 void dsi_panel_set_backlight_control(struct dsi_panel *panel,
@@ -4732,6 +4774,7 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	}
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
+	panel->hbm_active = false;
 
 	mutex_unlock(&panel->panel_lock);
 	return rc;
