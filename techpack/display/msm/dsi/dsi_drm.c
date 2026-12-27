@@ -166,7 +166,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	int rc = 0;
 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
 	struct drm_panel *drm_panel;
-	struct drm_panel_notifier notify_data;
+	struct drm_panel_notifier notify_data = { 0 };
 	int power_mode = DRM_PANEL_BLANK_UNBLANK;
 
 	if (!bridge) {
@@ -225,6 +225,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		DSI_ERR("[%d] DSI display enable failed, rc=%d\n",
 				c_bridge->id, rc);
 		(void)dsi_display_unprepare(c_bridge->display);
+		SDE_ATRACE_END("dsi_display_enable");
+		return;
 	}
 	SDE_ATRACE_END("dsi_display_enable");
 
@@ -289,10 +291,10 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 {
 	int rc = 0;
 	int private_flags;
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
-	struct dsi_display *display = c_bridge->display;
+	struct dsi_bridge *c_bridge;
+	struct dsi_display *display;
 	struct drm_panel *drm_panel;
-	struct drm_panel_notifier notify_data;
+	struct drm_panel_notifier notify_data = { 0 };
 	int power_mode = DRM_PANEL_BLANK_POWERDOWN;
 
 	if (!bridge) {
@@ -300,6 +302,13 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 		return;
 	}
 
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge || !c_bridge->display) {
+		DSI_ERR("Incorrect bridge details\n");
+		return;
+	}
+
+	display = c_bridge->display;
 	drm_panel = dsi_display_get_drm_panel(display);
 	if (!drm_panel) {
 		DSI_ERR("Invalid drm_panel\n");
@@ -314,14 +323,14 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 	drm_panel_notifier_call_chain(drm_panel,
 			DRM_PANEL_R_EARLY_EVENT_BLANK, &notify_data);
 
-	if (display && display->drm_conn) {
+	if (display->drm_conn) {
 		display->poms_pending =
 			private_flags & MSM_MODE_FLAG_SEAMLESS_POMS;
 
 		sde_connector_helper_bridge_disable(display->drm_conn);
 	}
 
-	rc = dsi_display_pre_disable(c_bridge->display);
+	rc = dsi_display_pre_disable(display);
 	if (rc) {
 		DSI_ERR("[%d] DSI display pre disable failed, rc=%d\n",
 		       c_bridge->id, rc);
@@ -331,13 +340,19 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 {
 	int rc = 0;
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	struct dsi_bridge *c_bridge;
 	struct drm_panel *drm_panel;
-	struct drm_panel_notifier notify_data;
+	struct drm_panel_notifier notify_data = { 0 };
 	int power_mode = DRM_PANEL_BLANK_POWERDOWN;
 
 	if (!bridge) {
 		DSI_ERR("Invalid params\n");
+		return;
+	}
+
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge || !c_bridge->display) {
+		DSI_ERR("Incorrect bridge details\n");
 		return;
 	}
 
@@ -359,6 +374,7 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		DSI_ERR("[%d] DSI display disable failed, rc=%d\n",
 		       c_bridge->id, rc);
 		SDE_ATRACE_END("dsi_display_disable");
+		SDE_ATRACE_END("dsi_bridge_post_disable");
 		return;
 	}
 	SDE_ATRACE_END("dsi_display_disable");
