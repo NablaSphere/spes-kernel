@@ -268,6 +268,8 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 	}
 
 	if (bl_lvl != 0 && atomic_cmpxchg(&dsi_display->display_enabled, 1, 0) == 1) {
+		bool hbm_active = panel->hbm_active;
+
 		hbm_mode = panel->hbm_mode;
 
 		mutex_unlock(&panel->panel_lock);
@@ -280,7 +282,8 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 				panel->bl_config.bl_level != bl_lvl ||
 				panel->bl_config.bl_scale != bl_scale ||
 				panel->bl_config.bl_scale_sv != bl_scale_sv ||
-				panel->hbm_mode != hbm_mode)
+				panel->hbm_mode != hbm_mode ||
+				panel->hbm_active != hbm_active)
 			goto error;
 
 		clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
@@ -1111,8 +1114,11 @@ int dsi_display_set_power(struct drm_connector *connector,
 		int power_mode, void *disp)
 {
 	struct dsi_display *display = disp;
+	struct dsi_panel *panel;
 	struct drm_panel *drm_panel;
 	struct drm_panel_notifier notify_data = { 0 };
+	int prev_power_mode;
+	bool notify = false;
 	int rc = 0;
 
 	if (!display || !display->panel) {
@@ -1120,51 +1126,73 @@ int dsi_display_set_power(struct drm_connector *connector,
 		return -EINVAL;
 	}
 
+	panel = display->panel;
+
 	drm_panel = dsi_display_get_drm_panel(display);
 	if (!drm_panel) {
 		DSI_ERR("invalid drm_panel\n");
 		return -EINVAL;
 	}
 
+	if (power_mode != SDE_MODE_DPMS_LP1 &&
+	    power_mode != SDE_MODE_DPMS_LP2 &&
+	    power_mode != SDE_MODE_DPMS_ON)
+		return rc;
+
 	notify_data.is_primary = display->is_prim_display;
 	notify_data.data = &power_mode;
 
-	switch (power_mode) {
-	case SDE_MODE_DPMS_LP1:
-		drm_panel_notifier_call_chain(drm_panel,
-				DRM_PANEL_EARLY_EVENT_BLANK, &notify_data);
-		rc = dsi_panel_set_lp1(display->panel);
-		drm_panel_notifier_call_chain(drm_panel,
-				DRM_PANEL_EVENT_BLANK, &notify_data);
-		break;
-	case SDE_MODE_DPMS_LP2:
-		drm_panel_notifier_call_chain(drm_panel,
-				DRM_PANEL_EARLY_EVENT_BLANK, &notify_data);
-		rc = dsi_panel_set_lp2(display->panel);
-		drm_panel_notifier_call_chain(drm_panel,
-				DRM_PANEL_EVENT_BLANK, &notify_data);
-		break;
-	case SDE_MODE_DPMS_ON:
-		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
-			(display->panel->power_mode == SDE_MODE_DPMS_LP2)) {
-			drm_panel_notifier_call_chain(drm_panel,
-					DRM_PANEL_EARLY_EVENT_BLANK, &notify_data);
-			rc = dsi_panel_set_nolp(display->panel);
-			drm_panel_notifier_call_chain(drm_panel,
-					DRM_PANEL_EVENT_BLANK, &notify_data);
-		}
-		break;
-	case SDE_MODE_DPMS_OFF:
-	default:
-		return rc;
+	if (power_mode == SDE_MODE_DPMS_LP1 ||
+	    power_mode == SDE_MODE_DPMS_LP2) {
+		notify = true;
+	} else {
+		mutex_lock(&display->display_lock);
+		dsi_panel_acquire_panel_lock(panel);
+		notify = (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+			  panel->power_mode == SDE_MODE_DPMS_LP2);
+		dsi_panel_release_panel_lock(panel);
+		mutex_unlock(&display->display_lock);
 	}
 
-	SDE_EVT32(display->panel->power_mode, power_mode, rc);
+	if (notify)
+		drm_panel_notifier_call_chain(drm_panel,
+				DRM_PANEL_EARLY_EVENT_BLANK, &notify_data);
+
+	mutex_lock(&display->display_lock);
+	dsi_panel_acquire_panel_lock(panel);
+	prev_power_mode = panel->power_mode;
+	dsi_panel_release_panel_lock(panel);
+
+	switch (power_mode) {
+	case SDE_MODE_DPMS_LP1:
+		rc = dsi_panel_set_lp1(panel);
+		break;
+	case SDE_MODE_DPMS_LP2:
+		rc = dsi_panel_set_lp2(panel);
+		break;
+	case SDE_MODE_DPMS_ON:
+		if (prev_power_mode == SDE_MODE_DPMS_LP1 ||
+		    prev_power_mode == SDE_MODE_DPMS_LP2)
+			rc = dsi_panel_set_nolp(panel);
+		break;
+	default:
+		break;
+	}
+
+	SDE_EVT32(prev_power_mode, power_mode, rc);
 	DSI_DEBUG("Power mode transition from %d to %d %s",
-			display->panel->power_mode, power_mode,
+			prev_power_mode, power_mode,
 			rc ? "failed" : "successful");
-	if (!rc)
-		display->panel->power_mode = power_mode;
+	if (!rc) {
+		dsi_panel_acquire_panel_lock(panel);
+		panel->power_mode = power_mode;
+		dsi_panel_release_panel_lock(panel);
+	}
+	mutex_unlock(&display->display_lock);
+
+	if (notify)
+		drm_panel_notifier_call_chain(drm_panel,
+				DRM_PANEL_EVENT_BLANK, &notify_data);
 
 	return rc;
 }
@@ -5139,6 +5167,7 @@ static ssize_t sysfs_hbm_write(struct device *dev,
 	struct dsi_panel *panel;
 	u32 cached_bl_level;
 	bool switch_off = false;
+	bool in_lp = false;
 	int hbm_mode;
 	int ret = 0, clk_rc;
 
@@ -5167,9 +5196,48 @@ static ssize_t sysfs_hbm_write(struct device *dev,
 		goto out_unlock;
 	}
 
+	in_lp = (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+		 panel->power_mode == SDE_MODE_DPMS_LP2);
+	if (in_lp) {
+		ret = dsi_panel_validate_hbm_mode_locked(panel, hbm_mode);
+		if (ret)
+			goto out_unlock;
+
+		if (hbm_mode == 0 && panel->hbm_active) {
+			ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
+					DSI_CORE_CLK, DSI_CLK_ON);
+			if (ret) {
+				DSI_ERR("[%s] failed to enable DSI core clocks, rc=%d\n",
+				       display->name, ret);
+				goto out_unlock;
+			}
+
+			ret = dsi_panel_apply_hbm_mode_locked(panel, 0);
+			if (ret) {
+				DSI_ERR("unable to disable hbm in LP, ret=%d\n", ret);
+			} else {
+				panel->hbm_mode = 0;
+				panel->hbm_active = false;
+			}
+
+			clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+					DSI_CORE_CLK, DSI_CLK_OFF);
+			if (clk_rc) {
+				DSI_ERR("[%s] failed to disable DSI core clocks, rc=%d\n",
+				       display->name, clk_rc);
+				if (!ret)
+					ret = clk_rc;
+			}
+			goto out_unlock;
+		}
+
+		panel->hbm_mode = hbm_mode;
+		goto out_unlock;
+	}
+
 	cached_bl_level = dsi_display_scale_backlight(panel,
 			dsi_panel_get_bl_level(panel));
-	switch_off = (panel->hbm_mode > 0 && hbm_mode == 0);
+	switch_off = (panel->hbm_active && hbm_mode == 0);
 
 	ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_ON);
@@ -5184,6 +5252,7 @@ static ssize_t sysfs_hbm_write(struct device *dev,
 		DSI_ERR("unable to set hbm mode, ret=%d\n", ret);
 	} else {
 		panel->hbm_mode = hbm_mode;
+		panel->hbm_active = (hbm_mode != 0);
 		if (switch_off) {
 			ret = dsi_panel_set_backlight(panel, cached_bl_level);
 			if (ret)
@@ -7948,7 +8017,7 @@ int dsi_display_post_enable(struct dsi_display *display)
 {
 	int rc = 0;
 
-	if (!display) {
+	if (!display || !display->panel) {
 		DSI_ERR("Invalid params\n");
 		return -EINVAL;
 	}
@@ -7967,6 +8036,24 @@ int dsi_display_post_enable(struct dsi_display *display)
 			DSI_ERR("[%s] panel post-enable failed, rc=%d\n",
 				display->name, rc);
 	}
+
+	dsi_panel_acquire_panel_lock(display->panel);
+	if (display->panel->panel_initialized &&
+	    display->panel->hbm_mode &&
+	    !display->panel->hbm_active &&
+	    display->panel->power_mode != SDE_MODE_DPMS_LP1 &&
+	    display->panel->power_mode != SDE_MODE_DPMS_LP2) {
+		int hbm_rc = dsi_panel_apply_hbm_mode_locked(display->panel,
+				display->panel->hbm_mode);
+
+		if (hbm_rc)
+			DSI_ERR("[%s] failed to restore hbm mode %d, rc=%d\n",
+				display->name, display->panel->hbm_mode,
+				hbm_rc);
+		else
+			display->panel->hbm_active = true;
+	}
+	dsi_panel_release_panel_lock(display->panel);
 
 	/* remove the clk vote for CMD mode panels */
 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
